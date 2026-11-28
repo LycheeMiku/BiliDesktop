@@ -8,16 +8,17 @@ using System.Windows.Input;
 
 namespace BiliDesktop;
 
-public partial class KeywordWindow : Window
+public partial class KeywordView : UserControl
 {
     private readonly BackupStore store;
     private readonly Action trigger;
     private readonly DispatcherTimer refresh = new() { Interval = TimeSpan.FromSeconds(2) };
     private readonly ObservableCollection<string> keywords = [];
     private sealed record Choice(string Label, int Value);
-    public KeywordWindow(BackupStore store, Action trigger)
+    public KeywordView(BackupStore store, Action trigger)
     {
         this.store = store; this.trigger = trigger; InitializeComponent();
+        Localizer.TrackStatuses(Status);
         SinceDate.SelectedDate = DateTime.Today;
         DirectoryBox.Text = AppSettings.IndependentDownloadDirectory();
         Terms.ItemsSource = keywords;
@@ -27,8 +28,21 @@ public partial class KeywordWindow : Window
         RateLabel.SetResourceReference(TextBlock.TextProperty, Localizer.Key("查询速率"));
         AddTermButton.SetResourceReference(ContentControl.ContentProperty, Localizer.Key("添加关键词"));
         RemoveTermButton.SetResourceReference(ContentControl.ContentProperty, Localizer.Key("移除关键词"));
-        Localizer.LanguageChanged += RefreshOptions; RefreshOptions();
-        refresh.Tick += (_, _) => RefreshRules(); refresh.Start(); RefreshRules(); Closed += (_, _) => { refresh.Stop(); Localizer.LanguageChanged -= RefreshOptions; };
+        RefreshOptions();
+        refresh.Tick += (_, _) => RefreshRules();
+        IsVisibleChanged += (_, _) =>
+        {
+            if (IsVisible)
+            {
+                RefreshOptions(); RefreshRules(); refresh.Start();
+                Localizer.LanguageChanged += RefreshOptions;
+            }
+            else
+            {
+                refresh.Stop();
+                Localizer.LanguageChanged -= RefreshOptions;
+            }
+        };
     }
     private void RefreshOptions()
     {

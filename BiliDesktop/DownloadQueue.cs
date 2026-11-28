@@ -8,9 +8,11 @@ namespace BiliDesktop;
 
 public enum DownloadState { Waiting, Running, Paused, Canceling, Failed, Canceled, Completed, Skipped }
 
+internal readonly record struct AutomaticDownloadKey(bool IsKeyword, long RuleId, string Bvid, long Cid, string Directory);
+
 public sealed class DownloadEntry : INotifyPropertyChanged
 {
-    private readonly Func<TransferControl, IProgress<string>, Task<string?>> work;
+    private Func<TransferControl, IProgress<string>, Task<string?>> work;
     private readonly DownloadQueue queue;
     private TransferControl? control;
     private DownloadState state = DownloadState.Waiting;
@@ -36,6 +38,7 @@ public sealed class DownloadEntry : INotifyPropertyChanged
     public string Eta => transfer is { Total: > 0, BytesPerSecond: > 0 } p && State == DownloadState.Running ? TimeSpan.FromSeconds(Math.Clamp((p.Total - p.Completed) / (double)p.BytesPerSecond, 0, 359999)).ToString(@"hh\:mm\:ss") : "—";
     public bool CanPause => State is DownloadState.Waiting or DownloadState.Running && control?.CanPause == true;
     public bool CanRetry => !retired && State is (DownloadState.Failed or DownloadState.Canceled or DownloadState.Skipped);
+    internal bool IsActive => State is DownloadState.Waiting or DownloadState.Running or DownloadState.Paused or DownloadState.Canceling;
     public Task Completion { get; private set; } = Task.CompletedTask;
     public Exception? Failure { get; private set; }
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -43,6 +46,13 @@ public sealed class DownloadEntry : INotifyPropertyChanged
     private void NotifyProgress() { Notify(nameof(Percent)); Notify(nameof(ProgressText)); Notify(nameof(Speed)); Notify(nameof(Connections)); Notify(nameof(Eta)); Notify(nameof(CanPause)); }
     internal DownloadEntry(DownloadQueue queue, string title, string destination, Func<TransferControl, IProgress<string>, Task<string?>> work, long? backupRuleId = null)
     { this.queue = queue; this.title = title; this.destination = destination; this.work = work; BackupRuleId = backupRuleId; }
+    internal void Restart(string title, string destination, Func<TransferControl, IProgress<string>, Task<string?>> newWork)
+    {
+        Title = title;
+        Destination = destination;
+        work = newWork;
+        Start();
+    }
     internal void Start()
     {
         if (retired || State is not (DownloadState.Waiting or DownloadState.Failed or DownloadState.Canceled or DownloadState.Skipped)) return;
@@ -74,9 +84,10 @@ public sealed class DownloadQueue
     public static DownloadQueue Shared { get; } = new();
     public ObservableCollection<DownloadEntry> Items { get; } = [];
     private readonly string historyPath;
+    private readonly Dictionary<AutomaticDownloadKey, DownloadEntry> automaticEntries = [];
     private bool historyReadable = true;
     public string? HistoryWarning { get; private set; }
-    public bool HasActive => Items.Any(x => x.State is DownloadState.Waiting or DownloadState.Running or DownloadState.Paused or DownloadState.Canceling);
+    public bool HasActive => Items.Any(x => x.IsActive);
     public DownloadQueue(string? path = null)
     {
         historyPath = path ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BiliDesktop", "download-history.json");
@@ -85,7 +96,7 @@ public sealed class DownloadQueue
             if (!File.Exists(historyPath)) return;
             var history = JsonSerializer.Deserialize<List<HistoryItem>>(File.ReadAllText(historyPath)) ?? throw new InvalidDataException();
             if (history.Any(item => item is null || string.IsNullOrWhiteSpace(item.Title) || string.IsNullOrWhiteSpace(item.Path) || !Path.IsPathFullyQualified(item.Path))) throw new InvalidDataException();
-            foreach (var item in history) _ = Path.GetFullPath(item.Path);
+            history = history.Select(item => item with { Path = Path.GetFullPath(item.Path) }).DistinctBy(item => item.Path, StringComparer.OrdinalIgnoreCase).ToList();
             foreach (var item in history) { var entry = new DownloadEntry(this, item.Title, item.Path, (_, _) => Task.FromResult<string?>(null)); entry.MarkCompleted(); Items.Add(entry); }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidDataException or ArgumentException) { historyReadable = false; HistoryWarning = "下载历史无法读取，原文件已保留；本次完成记录不会写入。"; }
@@ -95,13 +106,37 @@ public sealed class DownloadQueue
     {
         var item = new DownloadEntry(this, title, path, work, backupRuleId); Items.Insert(0, item); item.Start(); return item;
     }
-    public void Remove(DownloadEntry item) { if (item.State is DownloadState.Waiting or DownloadState.Running or DownloadState.Paused or DownloadState.Canceling) throw new InvalidOperationException("请先取消下载。"); Items.Remove(item); SaveHistory(); }
+    internal DownloadEntry EnqueueAutomatic(string title, string directory, Func<TransferControl, IProgress<string>, Task<string?>> work, AutomaticDownloadKey key)
+    {
+        if (automaticEntries.TryGetValue(key, out var existing))
+        {
+            if (existing.IsActive) return existing;
+            if (existing.CanRetry)
+            {
+                existing.Restart(title, directory, work);
+                return existing;
+            }
+        }
+        var entry = new DownloadEntry(this, title, directory, work, key.IsKeyword ? null : key.RuleId);
+        automaticEntries[key] = entry;
+        Items.Insert(0, entry);
+        entry.Start();
+        return entry;
+    }
+    public void Remove(DownloadEntry item)
+    {
+        if (item.IsActive) throw new InvalidOperationException("请先取消下载。");
+        Items.Remove(item);
+        foreach (var key in automaticEntries.Where(pair => ReferenceEquals(pair.Value, item)).Select(pair => pair.Key).ToArray())
+            automaticEntries.Remove(key);
+        SaveHistory();
+    }
     internal void SaveHistory()
     {
         if (!historyReadable) return;
         var temp = historyPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        try { Directory.CreateDirectory(Path.GetDirectoryName(historyPath)!); File.WriteAllText(temp, JsonSerializer.Serialize(Items.Where(x => x.State == DownloadState.Completed).Select(x => new HistoryItem(x.Title, x.Destination)))); File.Move(temp, historyPath, true); HistoryWarning = null; }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { HistoryWarning = "下载历史保存失败，请检查目录权限。"; }
+        try { Directory.CreateDirectory(Path.GetDirectoryName(historyPath)!); File.WriteAllText(temp, JsonSerializer.Serialize(Items.Where(x => x.State == DownloadState.Completed).Select(x => new HistoryItem(x.Title, x.Destination)).DistinctBy(x => Path.GetFullPath(x.Path), StringComparer.OrdinalIgnoreCase))); File.Move(temp, historyPath, true); HistoryWarning = null; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { HistoryWarning = "下载历史保存失败，请检查目录权限。"; }
         finally { try { if (File.Exists(temp)) File.Delete(temp); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
     }
 }

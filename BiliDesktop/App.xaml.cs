@@ -30,10 +30,7 @@ public partial class App : Application
             MessageBox.Show(Localizer.Translate("无法检查程序是否已运行：") + ex.Message, "BiliDesktop", MessageBoxButton.OK, MessageBoxImage.Error);
             instance?.Dispose(); instance = null; Shutdown(); return;
         }
-        EventManager.RegisterClassHandler(typeof(Window), FrameworkElement.LoadedEvent, new RoutedEventHandler((sender, args) =>
-        {
-            if (sender is Window window && ReferenceEquals(sender, args.OriginalSource)) Localizer.AttachStatuses(window);
-        }));
+        Localizer.RegisterStatusTracking();
         base.OnStartup(e);
         var main = new MainWindow(); MainWindow = main;
         instance.StartListening(() => Dispatcher.BeginInvoke(() => { if (MainWindow is MainWindow window) window.ActivateFromAnotherInstance(); }));

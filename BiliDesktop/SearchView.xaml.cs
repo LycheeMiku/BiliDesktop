@@ -15,9 +15,10 @@ public sealed class SearchResultItem(SearchVideo video) : INotifyPropertyChanged
     public string ViewsLabel => $"{Localizer.Translate("播放量")}  {(Video.Views.HasValue ? Video.Views.Value.ToString("N0") : "—")}";
     public BitmapSource? Preview { get => preview; set { preview = value; PropertyChanged?.Invoke(this, new(nameof(Preview))); } }
     public event PropertyChangedEventHandler? PropertyChanged;
+    internal void RefreshLabels() => PropertyChanged?.Invoke(this, new(nameof(ViewsLabel)));
 }
 
-public partial class SearchWindow : Window
+public partial class SearchView : UserControl, IDisposable
 {
     private readonly BiliApi api;
     private string currentKeyword = "";
@@ -30,16 +31,35 @@ public partial class SearchWindow : Window
     private CancellationTokenSource? coverCancellation;
     private CancellationTokenSource? detailCancellation;
     private long? selectedAuthorId;
+    private SearchVideoDetails? selectedDetails;
     private IReadOnlyList<SearchResultItem> currentItems = [];
-    public string? SelectedBvid { get; private set; }
     public event Action<string>? VideoSelected;
+    public event Action<long>? AuthorSelected;
 
-    public SearchWindow(BiliApi api)
+    public SearchView(BiliApi api)
     {
         this.api = api; InitializeComponent();
+        Localizer.TrackStatuses(State, DetailState, PageLabel);
         DetailsGroup.SetResourceReference(HeaderedContentControl.HeaderProperty, Localizer.Key("视频详情"));
-        DetailState.Text = Localizer.Translate("选择视频查看详情");
-        Closed += (_, _) => { closed = true; ++version; ClearPage(); };
+        DetailState.Text = "选择视频查看详情";
+        IsVisibleChanged += (_, _) =>
+        {
+            if (IsVisible) { RefreshLabels(); Localizer.LanguageChanged += RefreshLabels; }
+            else Localizer.LanguageChanged -= RefreshLabels;
+        };
+    }
+    public void Dispose() { closed = true; ++version; Localizer.LanguageChanged -= RefreshLabels; ClearPage(); }
+
+    private void RefreshLabels()
+    {
+        foreach (var item in currentItems) item.RefreshLabels();
+        if (Results.SelectedItem is not SearchResultItem selected) return;
+        if (selectedDetails is not null) RenderDetails(selectedDetails, selected.Video);
+        else
+        {
+            DetailStats.Text = selected.ViewsLabel;
+            SetAuthor(selected.Video.Author, selected.Video.AuthorId);
+        }
     }
 
     private async void Search_Click(object sender, RoutedEventArgs e)
@@ -54,8 +74,8 @@ public partial class SearchWindow : Window
     private void ClearDetails()
     {
         ++detailVersion; detailCancellation?.Cancel(); detailCancellation = null;
-        selectedAuthorId = null; AuthorName.Text = ""; AuthorLink.IsEnabled = false; DetailAuthor.Visibility = Visibility.Collapsed;
-        DetailTitle.Text = ""; DetailMeta.Text = ""; DetailStats.Text = ""; DetailDescription.Text = ""; DetailState.Text = Localizer.Translate("选择视频查看详情");
+        selectedDetails = null; selectedAuthorId = null; AuthorName.Text = ""; AuthorLink.IsEnabled = false; DetailAuthor.Visibility = Visibility.Collapsed;
+        DetailTitle.Text = ""; DetailMeta.Text = ""; DetailStats.Text = ""; DetailDescription.Text = ""; DetailState.Text = "选择视频查看详情";
     }
     private void ClearPage()
     {
@@ -66,7 +86,7 @@ public partial class SearchWindow : Window
     internal async Task SearchAsync(int requested)
     {
         var request = ++version;
-        ClearPage(); Previous.IsEnabled = false; Next.IsEnabled = false; State.Text = Localizer.Translate("正在搜索…");
+        ClearPage(); Previous.IsEnabled = false; Next.IsEnabled = false; State.Text = "正在搜索…";
         try
         {
             var result = await api.SearchVideosAsync(currentKeyword, requested, currentOrder);
@@ -74,12 +94,12 @@ public partial class SearchWindow : Window
             page = result.Page; pageCount = result.PageCount;
             currentItems = result.Items.Select(item => new SearchResultItem(item)).ToArray(); Results.ItemsSource = currentItems;
             Previous.IsEnabled = page > 1; Next.IsEnabled = page < pageCount;
-            PageLabel.Text = pageCount > 0 ? string.Format(Localizer.Translate("第 {0} / {1} 页"), page, pageCount) : Localizer.Translate("无结果");
-            State.Text = string.Format(Localizer.Translate("本页 {0} 条"), result.Items.Count);
+            PageLabel.Text = pageCount > 0 ? $"第 {page} / {pageCount} 页" : "无结果";
+            State.Text = $"本页 {result.Items.Count} 条";
             var source = new CancellationTokenSource(); coverCancellation = source;
             _ = LoadCoversAsync(currentItems, request, source);
         }
-        catch (Exception ex) { if (!closed && request == version) { State.Text = Localizer.Dynamic("搜索失败：" + ex.Message); PageLabel.Text = ""; } }
+        catch (Exception ex) { if (!closed && request == version) { State.Text = "搜索失败：" + ex.Message; PageLabel.Text = ""; } }
     }
     private async Task LoadCoversAsync(IReadOnlyList<SearchResultItem> items, int request, CancellationTokenSource source)
     {
@@ -115,17 +135,18 @@ public partial class SearchWindow : Window
         DetailMeta.Text = $"{item.Video.Bvid}  ·  {item.Video.Duration}";
         DetailStats.Text = item.ViewsLabel;
         DetailDescription.Text = item.Video.Description;
-        DetailState.Text = Localizer.Translate("正在读取视频详情…");
+        DetailState.Text = "正在读取视频详情…";
         var request = detailVersion; var searchRequest = version; var session = api.SessionVersion;
         var source = new CancellationTokenSource(); detailCancellation = source;
         try
         {
             var details = await api.GetSearchVideoDetailsAsync(item.Video.Bvid, source.Token);
             if (closed || request != detailVersion || searchRequest != version || source.IsCancellationRequested || api.SessionVersion != session || !ReferenceEquals(Results.SelectedItem, item)) return;
+            selectedDetails = details;
             RenderDetails(details, item.Video);
         }
         catch (OperationCanceledException) { }
-        catch (Exception ex) { if (!closed && request == detailVersion && searchRequest == version) DetailState.Text = Localizer.Translate("详情读取失败：") + ex.Message; }
+        catch (Exception ex) { if (!closed && request == detailVersion && searchRequest == version) DetailState.Text = "详情读取失败：" + ex.Message; }
         finally { if (ReferenceEquals(detailCancellation, source)) detailCancellation = null; source.Dispose(); }
     }
     private void RenderDetails(SearchVideoDetails d, SearchVideo fallback)
@@ -152,11 +173,11 @@ public partial class SearchWindow : Window
     private void AuthorLink_Click(object sender, RoutedEventArgs e)
     {
         if (selectedAuthorId is not long id || id <= 0 || Results.SelectedItem is not SearchResultItem) return;
-        new UploaderWindow(api, id, autoFetch: true).Show();
+        AuthorSelected?.Invoke(id);
     }
     private void Open_Click(object sender, RoutedEventArgs e)
     {
         if (Results.SelectedItem is not SearchResultItem result) return;
-        SelectedBvid = result.Video.Bvid; VideoSelected?.Invoke(SelectedBvid); Close();
+        VideoSelected?.Invoke(result.Video.Bvid);
     }
 }

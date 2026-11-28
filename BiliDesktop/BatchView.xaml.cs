@@ -1,11 +1,11 @@
-using System.ComponentModel;
 using System.IO;
 using System.Windows;
+using System.Windows.Controls;
 using Microsoft.Win32;
 
 namespace BiliDesktop;
 
-public partial class BatchWindow : Window
+public partial class BatchView : UserControl
 {
     private static readonly SemaphoreSlim MetadataGate = new(4, 4);
     private readonly BiliApi api;
@@ -23,18 +23,18 @@ public partial class BatchWindow : Window
     private bool running;
     internal bool IsRunning => running;
 
-    public BatchWindow(BiliApi api, VideoInfo? video, IReadOnlyList<CollectionVideo>? collection, VideoStream? preferredVideo, AudioStream? preferredAudio, DownloadQueue? taskQueue = null, FavoriteFolder? favoriteFolder = null, long? favoriteAccountId = null, BackupStore? favoriteStore = null, string? initialDirectory = null)
+    public BatchView(BiliApi api, VideoInfo? video, IReadOnlyList<CollectionVideo>? collection, VideoStream? preferredVideo, AudioStream? preferredAudio, DownloadQueue? taskQueue = null, FavoriteFolder? favoriteFolder = null, long? favoriteAccountId = null, BackupStore? favoriteStore = null, string? initialDirectory = null)
     {
         if (video is null && collection is null) throw new ArgumentException("没有批量下载条目。");
         this.api = api; this.preferredVideo = preferredVideo; this.preferredAudio = preferredAudio; groupVideo = collection is null ? video : null; this.taskQueue = taskQueue ?? DownloadQueue.Shared;
         this.favoriteFolder = favoriteFolder; this.favoriteAccountId = favoriteAccountId; this.favoriteStore = favoriteStore; favoriteSession = api.SessionVersion;
         collectionTitle = collection is null ? null : (!string.IsNullOrWhiteSpace(video?.CollectionTitle) ? video.CollectionTitle : collection.Select(x => x.CollectionTitle).FirstOrDefault(x => !string.IsNullOrWhiteSpace(x)));
         InitializeComponent();
+        Localizer.TrackStatuses(Summary);
         QueueButton.SetResourceReference(System.Windows.Controls.ContentControl.ContentProperty, Localizer.Key("下载任务"));
         jobs = collection is null
             ? video!.Pages.Select((p, i) => new BatchJob { Number = i + 1, Bvid = p.Bvid ?? video.Bvid, Page = p, Label = p.Label }).ToList()
             : collection.Select((v, i) => new BatchJob { Number = i + 1, Bvid = v.Bvid, Label = v.Title, CollectionTitle = collectionTitle ?? v.CollectionTitle, CollectionNumber = v.CollectionNumber, CollectionItemTitle = v.CollectionNumber.HasValue ? v.Title : null }).ToList();
-        if (collection is not null) Title = Localizer.Translate("合集批量下载");
         Jobs.ItemsSource = jobs;
         try { DirectoryBox.Text = !string.IsNullOrWhiteSpace(initialDirectory) && Directory.Exists(initialDirectory) ? initialDirectory : AppSettings.LoadDownloadDirectory(); }
         catch (Exception ex) { DirectoryBox.Text = Environment.GetFolderPath(Environment.SpecialFolder.MyVideos); Summary.Text = "读取下载目录失败：" + ex.Message; }
@@ -50,8 +50,14 @@ public partial class BatchWindow : Window
     private void SelectNone_Click(object sender, RoutedEventArgs e) { CommitJobEdit(); foreach (var job in jobs) job.Selected = false; Jobs.Items.Refresh(); }
     private void Queue_Click(object sender, RoutedEventArgs e) => WindowCoordinator.ShowDownloads(taskQueue);
     private void Mode_Changed(object sender, System.Windows.Controls.SelectionChangedEventArgs e) { if (AudioOptions is not null && Mode is not null) AudioOptions.Visibility = Mode.SelectedIndex == 2 ? Visibility.Visible : Visibility.Collapsed; }
-    private void Stop_Click(object sender, RoutedEventArgs e) { cancellation?.Cancel(); Stop.IsEnabled = false; Summary.Text = "已停止排队，正在等待已开始的任务…"; }
-    private void Window_Closing(object sender, CancelEventArgs e) { if (running) { e.Cancel = true; Summary.Text = "请先停止排队并等待已开始的任务结束。"; } }
+    internal void StopQueuing() => cancellation?.Cancel();
+    private void Stop_Click(object sender, RoutedEventArgs e) { StopQueuing(); Stop.IsEnabled = false; Summary.Text = "已停止排队，正在等待已开始的任务…"; }
+    internal bool CanLeave()
+    {
+        if (!running) return true;
+        Summary.Text = "请先停止排队并等待已开始的任务结束。";
+        return false;
+    }
 
     private void SetRunning(bool value)
     {
@@ -108,7 +114,12 @@ public partial class BatchWindow : Window
                     {
                         job.Status = "等待读取视频信息…";
                         await MetadataGate.WaitAsync(token.Token);
-                        try { job.Status = "正在读取视频分 P…"; metadata = await api.GetVideoAsync(job.Bvid, token.Token); }
+                        try
+                        {
+                            token.Token.ThrowIfCancellationRequested();
+                            job.Status = "正在读取视频分 P…";
+                            metadata = await api.GetVideoAsync(job.Bvid, token.Token);
+                        }
                         finally { MetadataGate.Release(); }
                     }
                     token.Token.ThrowIfCancellationRequested();

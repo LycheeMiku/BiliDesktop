@@ -19,7 +19,6 @@ public partial class MainWindow : Window
     private string? parsingInput;
     private int sizeVersion;
     private CancellationTokenSource? sizeCancellation;
-    private int authVersion;
     private BackupStore? backupStore;
     private BackupEngine? backupEngine;
     private KeywordEngine? keywordEngine;
@@ -30,6 +29,7 @@ public partial class MainWindow : Window
     private readonly UpdateChecker updateChecker;
     private bool updateChecking;
     private bool updatesStarted;
+    private string? lastNotifiedVersion;
     private AvailableRelease? availableRelease;
     private UpdateWindow? updateWindow;
     private Mutex? backupMutex;
@@ -39,20 +39,29 @@ public partial class MainWindow : Window
     private bool liveCloseAllowed;
     private readonly DownloadCloseGuard downloadCloseGuard = new();
     private bool allowBackground;
+    private bool backgroundInitialized;
     private bool mainClosed;
     private bool exitRequested;
     private BackgroundWindowController? background;
-    private KeywordWindow? keywordWindow;
+    private SearchView? searchView;
+    private UploaderView? uploaderView;
+    private FavoritesView? favoritesView;
+    private bool initializingLive;
     private AboutWindow? aboutWindow;
     private SettingsWindow? settingsWindow;
     private readonly IStartupValueStore startupStore;
     private string? startupExecutable;
 
     public MainWindow() : this(new BiliApi(), true) { }
-    internal MainWindow(BiliApi api, bool enableBackground, IStartupValueStore? startupValueStore = null, string? startupPath = null, UpdateChecker? updateChecker = null, bool? startUpdateChecks = null)
+    internal MainWindow(BiliApi api, bool enableBackground, IStartupValueStore? startupValueStore = null, string? startupPath = null, UpdateChecker? updateChecker = null, bool? startUpdateChecks = null, BackupStore? backupStore = null, LiveManager? liveManager = null, string? credentialFile = null)
     {
         this.api = api; this.updateChecker = updateChecker ?? new UpdateChecker(); startupStore = startupValueStore ?? new WindowsStartupStore();
+        this.backupStore = backupStore; this.liveManager = liveManager;
+        this.credentialFile = credentialFile;
+        initializingLive = enableBackground && liveManager is null;
         InitializeComponent();
+        Localizer.TrackStatuses(Status, LoginStatus, SelectedSize);
+        InitializeAccountControls();
         if (enableBackground || startupValueStore is not null) try
         {
             startupExecutable = startupPath ?? Environment.ProcessPath;
@@ -61,7 +70,13 @@ public partial class MainWindow : Window
         catch (Exception ex) { startupExecutable = null; Status.Text = "开机启动不可用：" + ex.Message; }
         QualityLabel.SetResourceReference(TextBlock.TextProperty, Localizer.Key("清晰度")); CodecLabel.SetResourceReference(TextBlock.TextProperty, Localizer.Key("视频编码"));
         SettingsButton.SetResourceReference(ContentControl.ContentProperty, Localizer.Key("设置"));
-        LiveButton.SetResourceReference(ContentControl.ContentProperty, Localizer.Key("直播录制"));
+        ParseTab.SetResourceReference(HeaderedContentControl.HeaderProperty, Localizer.Key("视频解析"));
+        SearchTab.SetResourceReference(HeaderedContentControl.HeaderProperty, Localizer.Key("搜索视频"));
+        UploaderTab.SetResourceReference(HeaderedContentControl.HeaderProperty, Localizer.Key("搜索 UP 主"));
+        FavoritesTab.SetResourceReference(HeaderedContentControl.HeaderProperty, Localizer.Key("收藏夹"));
+        KeywordTab.SetResourceReference(HeaderedContentControl.HeaderProperty, Localizer.Key("关键词查找"));
+        LiveTab.SetResourceReference(HeaderedContentControl.HeaderProperty, Localizer.Key("直播录制"));
+        ParseBackButton.SetResourceReference(ContentControl.ContentProperty, Localizer.Key("返回视频解析"));
         AccountLabel.SetResourceReference(TextBlock.TextProperty, Localizer.Key("账号"));
         EmptyState.SetResourceReference(TextBlock.TextProperty, Localizer.Key("输入视频链接、BV 或 AV 号"));
         DownloadQueueButton.SetResourceReference(ContentControl.ContentProperty, Localizer.Key("下载任务"));
@@ -72,8 +87,8 @@ public partial class MainWindow : Window
         try { MediaDownload.Configure(AppSettings.LoadTransferOptions()); } catch (Exception) { MediaDownload.Configure(new(8, 16)); }
         if (enableBackground) try
         {
-            backupStore = new BackupStore(); var gateway = new QueuedBackupGateway(api);
-            backupEngine = new BackupEngine(backupStore, gateway); keywordEngine = new KeywordEngine(backupStore, gateway);
+            this.backupStore ??= new BackupStore(); var gateway = new QueuedBackupGateway(api);
+            backupEngine = new BackupEngine(this.backupStore, gateway); keywordEngine = new KeywordEngine(this.backupStore, gateway);
             var identity = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Environment.UserName)))[..16];
             backupMutex = new Mutex(true, @"Local\BiliDesktopBackup-" + identity, out ownsBackupMutex);
             backupTimer.Tick += (_, _) => RunBackups();
@@ -81,25 +96,32 @@ public partial class MainWindow : Window
         catch (Exception ex) { Status.Text = "自动备份不可用：" + ex.Message; }
         if (enableBackground) Loaded += async (_, _) =>
         {
+            if (backgroundInitialized) return;
+            backgroundInitialized = true;
             if (Environment.GetCommandLineArgs().Skip(1).Any(arg => arg.Equals("--background", StringComparison.OrdinalIgnoreCase))) EnterBackground();
-            try { var stored = CredentialStore.LoadCredential(); if (stored is not null && !string.IsNullOrEmpty(stored.Cookie)) await AuthenticateAsync(stored.Cookie, true, stored.Expires); }
-            catch (Exception) { LoginStatus.Text = "无法读取保存的登录信息，请重新登录。"; }
-            try { if (!backupCancellation.IsCancellationRequested) liveManager = new LiveManager(api.RecorderCookie); }
+            await RestoreAccountsAsync();
+            try { if (!mainClosed) this.liveManager ??= new LiveManager(api.RecorderCookie); }
             catch (Exception ex) { Status.Text = "直播录制不可用：" + ex.Message; }
+            finally { initializingLive = false; if (!mainClosed && FeatureTabs.SelectedItem == LiveTab) InitializeLiveTab(); }
             if (!backupCancellation.IsCancellationRequested && backupEngine is not null) { backupTimer.Start(); RunBackups(); }
         };
+        else if (credentialFile is not null) Loaded += async (_, _) => await RestoreAccountsAsync();
         if (startUpdateChecks ?? enableBackground) Loaded += (_, _) => { if (updatesStarted) return; updatesStarted = true; updateTimer.Tick += async (_, _) => await CheckUpdatesAsync(); updateTimer.Start(); _ = CheckUpdatesAsync(); };
         Closing += OnClosing;
         Closed += (_, _) =>
         {
-            mainClosed = true; ++authVersion;
+            mainClosed = true; ++requestVersion;
+            accountCancellation.Cancel(); qrWindow?.Close();
             backupTimer.Stop(); backupCancellation.Cancel(); updateTimer.Stop(); updateCancellation.Cancel();
             updateWindow?.Close();
-            keywordWindow?.Close();
+            searchView?.Dispose();
+            uploaderView?.Dispose();
+            favoritesView?.Dispose();
+            ParseBatch?.StopQueuing();
             settingsWindow?.Close();
             sizeCancellation?.Cancel(); sizeCancellation?.Dispose();
             background?.Dispose();
-            liveManager?.Dispose();
+            this.liveManager?.Dispose();
             if (ownsBackupMutex) { try { backupMutex?.ReleaseMutex(); } catch (ApplicationException) { } }
             backupMutex?.Dispose();
         };
@@ -126,13 +148,13 @@ public partial class MainWindow : Window
             settingsWindow.Activate(); return settingsWindow;
         }
         if (ExclusiveWindow.ActivateExisting()) return null;
-        var window = new SettingsWindow(api, startupStore, startupExecutable, ReparseAfterUserAgentChangeAsync, enabled => allowBackground = enabled);
+        var window = new SettingsWindow(api, startupStore, startupExecutable, ReparseCurrentVideoAsync, enabled => allowBackground = enabled);
         settingsWindow = window;
         window.Closed += (_, _) => { if (ReferenceEquals(settingsWindow, window)) settingsWindow = null; };
         try { ExclusiveWindow.Show(window); } catch { settingsWindow = null; throw; }
         return window;
     }
-    private async Task ReparseAfterUserAgentChangeAsync()
+    private async Task ReparseCurrentVideoAsync()
     {
         if (mainClosed) return;
         var previous = parsingInput ?? (video is not null ? lastParsedInput : null);
@@ -156,25 +178,44 @@ public partial class MainWindow : Window
         {
             var result = await updateChecker.CheckAsync(zone ?? TimeZoneInfo.Local.Id, updateCancellation.Token);
             if (mainClosed || updateCancellation.IsCancellationRequested) return;
-            availableRelease = result; UpdateAvailable.Visibility = result is null ? Visibility.Collapsed : Visibility.Visible;
-            if (result is not null) ShowUpdateResult(result, null);
-            else updateWindow?.Close();
+            availableRelease = result;
+            UpdateAvailable.Visibility = result is null ? Visibility.Collapsed : Visibility.Visible;
+            UpdateAvailable.SetResourceReference(ContentControl.ContentProperty, Localizer.Key("更新可用"));
+            UpdateAvailable.ClearValue(ToolTipProperty);
+            if (result is null) updateWindow?.Close();
+            else if (!string.Equals(lastNotifiedVersion, result.Version, StringComparison.OrdinalIgnoreCase))
+            {
+                ShowUpdateResult(result);
+                lastNotifiedVersion = result.Version;
+            }
         }
         catch (OperationCanceledException) when (updateCancellation.IsCancellationRequested) { }
-        catch (Exception) { if (!mainClosed && !updateCancellation.IsCancellationRequested) { Status.Text = Localizer.Translate("更新检查失败，请检查网络连接后重试。"); ShowUpdateResult(null, "更新检查失败，请检查网络连接后重试。"); } }
+        catch (InvalidOperationException) when (!mainClosed && !updateCancellation.IsCancellationRequested)
+        {
+            UpdateAvailable.SetResourceReference(ToolTipProperty, Localizer.Key("更新检查失败，请检查网络连接后重试。"));
+            if (availableRelease is null)
+            {
+                UpdateAvailable.SetResourceReference(ContentControl.ContentProperty, Localizer.Key("重试更新检查"));
+                UpdateAvailable.Visibility = Visibility.Visible;
+            }
+        }
         finally { updateChecking = false; }
     }
-    private void UpdateAvailable_Click(object sender, RoutedEventArgs e) { if (availableRelease is not null) ShowUpdateResult(availableRelease, null); }
-    private void ShowUpdateResult(AvailableRelease? release, string? error)
+    private async void UpdateAvailable_Click(object sender, RoutedEventArgs e)
+    {
+        if (availableRelease is not null) ShowUpdateResult(availableRelease);
+        else await CheckUpdatesAsync();
+    }
+    private void ShowUpdateResult(AvailableRelease release)
     {
         if (updateWindow is not null)
         {
-            updateWindow.SetResult(release, error);
+            updateWindow.SetResult(release, null);
             if (!updateWindow.IsVisible) updateWindow.Show();
             if (updateWindow.WindowState == WindowState.Minimized) updateWindow.WindowState = WindowState.Normal;
             updateWindow.Activate(); return;
         }
-        var window = new UpdateWindow(release, error); updateWindow = window;
+        var window = new UpdateWindow(release, null); updateWindow = window;
         window.Closed += (_, _) => { if (ReferenceEquals(updateWindow, window)) updateWindow = null; };
         try { window.Show(); } catch { updateWindow = null; throw; }
     }
@@ -218,17 +259,17 @@ public partial class MainWindow : Window
         var selectedVideo = mode is 0 or 1 ? Streams.SelectedItem as VideoStream : null;
         var selectedAudio = mode is 0 or 2 ? AudioStreams.SelectedItem as AudioStream : null;
         if (mode == 3 || selectedVideo is null && selectedAudio is null) { SelectedSize.Text = ""; return; }
-        if (selectedVideo?.LegacySegments is not null || selectedAudio?.LegacySegments is not null) { SelectedSize.Text = Localizer.Translate("所选流大小未知"); return; }
-        SelectedSize.Text = Localizer.Translate("正在查询所选规格大小…");
+        if (selectedVideo?.LegacySegments is not null || selectedAudio?.LegacySegments is not null) { SelectedSize.Text = "所选流大小未知"; return; }
+        SelectedSize.Text = "正在查询所选规格大小…";
         var tasks = new[] { selectedVideo?.Urls, selectedAudio?.Urls }.Where(x => x is not null).Select(x => MediaSizeProbe.GetSizeAsync(x!, api.UserAgent, cancellation)).ToArray();
         try
         {
             var sizes = await Task.WhenAll(tasks);
             if (mainClosed || version != sizeVersion || cancellation.IsCancellationRequested) return;
-            SelectedSize.Text = sizes.All(x => x.HasValue) ? Localizer.Translate("所选流大小") + $": {sizes.Sum(x => x!.Value) / 1048576d:F1} MiB" : Localizer.Translate("所选流大小未知");
+            SelectedSize.Text = sizes.All(x => x.HasValue) ? $"所选流大小: {sizes.Sum(x => x!.Value) / 1048576d:F1} MiB" : "所选流大小未知";
         }
         catch (OperationCanceledException) { }
-        catch (Exception) { if (!mainClosed && version == sizeVersion && !cancellation.IsCancellationRequested) SelectedSize.Text = Localizer.Translate("所选流大小未知"); }
+        catch (Exception) { if (!mainClosed && version == sizeVersion && !cancellation.IsCancellationRequested) SelectedSize.Text = "所选流大小未知"; }
     }
 
     private void UpdateDownloadAvailability()
@@ -248,53 +289,6 @@ public partial class MainWindow : Window
             3 => !string.IsNullOrWhiteSpace(video?.CoverUrl),
             _ => false
         };
-    }
-
-    private async void Login_Click(object sender, RoutedEventArgs e)
-    {
-        await AuthenticateAsync(CookieText.Password, RememberLogin.IsChecked == true);
-        CookieText.Clear();
-    }
-
-    private async Task AuthenticateAsync(string cookie, bool remember, DateTimeOffset? expires = null)
-    {
-        var version = ++authVersion;
-        try
-        {
-            api.SetCookie(cookie); LoginStatus.Text = "正在验证…";
-            var account = await api.GetAccountInfoAsync();
-            if (version != authVersion) return;
-            if (remember) CredentialStore.Save(cookie, expires: expires); else CredentialStore.Delete();
-            liveManager?.UpdateCookie(api.RecorderCookie);
-            LoginStatus.Text = expires.HasValue ? $"{account.Name} · 已登录 · Cookie 到期时间 {expires.Value.LocalDateTime:yyyy-MM-dd HH:mm}" : $"{account.Name} · 已登录 · 有效期未知";
-            try
-            {
-                if (backupStore is not null) foreach (var rule in backupStore.List().Where(r => r.Enabled && r.AccountId == account.Mid)) backupStore.RunNow(rule.Id);
-                if (backupStore is not null) foreach (var rule in backupStore.ListKeywords().Where(r => r.Enabled)) backupStore.RunKeywordNow(rule.Id);
-                RunBackups();
-            }
-            catch (Exception ex) { Status.Text = "无法安排自动备份：" + ex.Message; }
-        }
-        catch (Exception ex)
-        {
-            if (version != authVersion) return;
-            api.SetCookie(""); liveManager?.UpdateCookie(""); LoginStatus.Text = $"验证失败：{ex.Message}";
-        }
-    }
-
-    private void Qr_Click(object sender, RoutedEventArgs e)
-    {
-        var expectedVersion = authVersion;
-        var window = new QrWindow(api);
-        window.LoginCompleted += async (cookie, expires) => { if (!mainClosed && expectedVersion == authVersion) await AuthenticateAsync(cookie, RememberLogin.IsChecked == true, expires); };
-        window.Show();
-    }
-
-    private void Logout_Click(object sender, RoutedEventArgs e)
-    {
-        ++authVersion; api.SetCookie(""); liveManager?.UpdateCookie(""); CookieText.Clear();
-        try { CredentialStore.Delete(); LoginStatus.Text = "未登录 · 有效期未知"; }
-        catch (Exception ex) { LoginStatus.Text = $"清除保存的登录信息失败：{ex.Message}"; }
     }
 
     private async void Parse_Click(object sender, RoutedEventArgs e) => await ParseVideoAsync(Input.Text);
@@ -342,31 +336,78 @@ public partial class MainWindow : Window
             video = first; lastParsedInput = first.Bvid; TitleText.Text = $"{first.Title} · {first.Owner}"; ResultsPanel.Visibility = Visibility.Visible; EmptyState.Visibility = Visibility.Collapsed;
             Pages.ItemsSource = first.Pages; Pages.SelectedIndex = 0; UpdateDownloadAvailability();
             Status.Text = $"合集共 {collection.Count} 个视频";
-            new BatchWindow(api, first, collection, null, null).Show();
+            ShowParseBatch(new BatchView(api, first, collection, null, null), "合集批量下载");
         }
         catch (Exception ex) { if (version == requestVersion) Status.Text = "读取合集失败：" + ex.Message; }
         finally { loadingCollection = false; UpdateDownloadAvailability(); }
     }
 
-    private void Search_Click(object sender, RoutedEventArgs e)
+    private void FeatureTabs_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        var window = new SearchWindow(api);
-        window.VideoSelected += bvid => { if (!mainClosed) { Input.Text = bvid; Parse_Click(sender, e); } };
-        window.Show();
+        if (!ReferenceEquals(e.Source, FeatureTabs) || mainClosed) return;
+        if (FeatureTabs.SelectedItem == SearchTab && searchView is null)
+        {
+            searchView = new SearchView(api);
+            searchView.VideoSelected += async bvid =>
+            {
+                if (mainClosed) return;
+                FeatureTabs.SelectedItem = ParseTab;
+                if (!LeaveParseBatch()) return;
+                Input.Text = bvid;
+                await ParseVideoAsync(bvid);
+            };
+            searchView.AuthorSelected += async mid =>
+            {
+                if (mainClosed) return;
+                FeatureTabs.SelectedItem = UploaderTab;
+                await uploaderView!.SelectAuthorAsync(mid);
+            };
+            SearchTab.Content = searchView;
+        }
+        else if (FeatureTabs.SelectedItem == UploaderTab)
+        {
+            if (uploaderView is null) UploaderTab.Content = uploaderView = new UploaderView(api);
+            uploaderView.SuggestAuthor(video?.OwnerId);
+        }
+        else if (FeatureTabs.SelectedItem == FavoritesTab && favoritesView is null)
+            FavoritesTab.Content = favoritesView = new FavoritesView(api, backupStore, RunBackups);
+        else if (FeatureTabs.SelectedItem == KeywordTab && KeywordTab.Content is null)
+            KeywordTab.Content = backupStore is not null ? new KeywordView(backupStore, RunBackups) : TabMessage("关键词自动下载不可用。");
+        else if (FeatureTabs.SelectedItem == LiveTab)
+            InitializeLiveTab();
     }
 
-    private void Uploader_Click(object sender, RoutedEventArgs e) => new UploaderWindow(api, video?.OwnerId).Show();
-    private void Favorites_Click(object sender, RoutedEventArgs e)
+    private void InitializeLiveTab()
     {
-        var window = new BackupWindow(api, backupStore, RunBackups);
-        if (backupStore is not null && !ownsBackupMutex) window.Title += "（由另一个窗口执行）";
-        window.Show();
+        if (LiveTab.Content is LiveView) return;
+        LiveTab.Content = liveManager is not null ? new LiveView(liveManager) : TabMessage(initializingLive
+            ? "正在初始化直播录制…" : "直播录制不可用，请检查录制目录或是否已有另一个实例。");
     }
-    private void Live_Click(object sender, RoutedEventArgs e)
+
+    private static TextBlock TabMessage(string text)
     {
-        if (liveManager is null) { Status.Text = "直播录制不可用，请检查录制目录或是否已有另一个实例。"; return; }
-        WindowCoordinator.ShowLive(liveManager);
+        var message = new TextBlock { TextWrapping = TextWrapping.Wrap };
+        message.SetResourceReference(TextBlock.TextProperty, Localizer.Key(text));
+        return message;
     }
+
+    private BatchView? ParseBatch => ParseBatchHost.Content as BatchView;
+    private void ShowParseBatch(BatchView batch, string title)
+    {
+        ParseBatchHost.Content = batch;
+        ParseBatchTitle.SetResourceReference(TextBlock.TextProperty, Localizer.Key(title));
+        ParseForm.Visibility = Visibility.Collapsed;
+        ParseBatchPanel.Visibility = Visibility.Visible;
+    }
+    private bool LeaveParseBatch()
+    {
+        if (ParseBatch?.CanLeave() == false) return false;
+        ParseBatchHost.Content = null;
+        ParseBatchPanel.Visibility = Visibility.Collapsed;
+        ParseForm.Visibility = Visibility.Visible;
+        return true;
+    }
+    private void ParseBack_Click(object sender, RoutedEventArgs e) => LeaveParseBatch();
 
     private async void OnClosing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
@@ -375,7 +416,7 @@ public partial class MainWindow : Window
         if (!explicitExit && allowBackground) { e.Cancel = true; EnterBackground(); return; }
         try
         {
-            var hasBatch = Application.Current.Windows.OfType<BatchWindow>().Any(w => w.IsRunning);
+            var hasBatch = ParseBatch?.IsRunning == true || uploaderView?.Batch?.IsRunning == true || favoritesView?.Batch?.IsRunning == true;
             if (!downloadCloseGuard.CanClose(Math.Max(MediaDownload.ActiveCount, DownloadQueue.Shared.HasActive || hasBatch ? 1 : 0), () => MessageBox.Show(Localizer.Translate("仍有下载任务正在进行。退出会中断这些任务，并保留已有的临时文件。是否退出？"), Localizer.Translate("退出程序"), MessageBoxButton.YesNo, MessageBoxImage.Warning) == MessageBoxResult.Yes)) { e.Cancel = true; return; }
         }
         catch (Exception ex) { e.Cancel = true; downloadCloseGuard.Reset(); Status.Text = "退出失败：" + ex.Message; return; }
@@ -414,29 +455,10 @@ public partial class MainWindow : Window
         catch (Exception ex) { if (!backupCancellation.IsCancellationRequested) Status.Text = "自动备份失败：" + ex.Message; }
     }
 
-    private void Keywords_Click(object sender, RoutedEventArgs e)
-    {
-        if (backupStore is null) { Status.Text = "关键词自动下载不可用。"; return; }
-        ShowKeywordWindow(backupStore, RunBackups, ownsBackupMutex);
-    }
-    internal void ShowKeywordWindow(BackupStore store, Action trigger, bool isExecutor)
-    {
-        if (keywordWindow is not null)
-        {
-            if (keywordWindow.WindowState == WindowState.Minimized) keywordWindow.WindowState = WindowState.Normal;
-            keywordWindow.Activate(); return;
-        }
-        var window = new KeywordWindow(store, trigger) { WindowStartupLocation = WindowStartupLocation.CenterScreen };
-        if (!isExecutor) window.Title += "（由另一个窗口执行）";
-        keywordWindow = window;
-        window.Closed += (_, _) => { if (ReferenceEquals(keywordWindow, window)) keywordWindow = null; };
-        try { window.Show(); } catch { keywordWindow = null; throw; }
-    }
-
     private void Batch_Click(object sender, RoutedEventArgs e)
     {
         if (video is null) return;
-        new BatchWindow(api, video, null, Streams.SelectedItem as VideoStream, AudioStreams.SelectedItem as AudioStream).Show();
+        ShowParseBatch(new BatchView(api, video, null, Streams.SelectedItem as VideoStream, AudioStreams.SelectedItem as AudioStream), "分 P 批量下载");
     }
 
     private async void Collection_Click(object sender, RoutedEventArgs e)
@@ -450,9 +472,11 @@ public partial class MainWindow : Window
         {
             Status.Text = "正在读取合集…";
             var collection = await api.GetCollectionAsync(mid, collectionId, new Progress<int>(count => Status.Text = $"已读取 {count} 个合集视频…"));
+            if (mainClosed || !ReferenceEquals(video, captured)) return;
             if (collection.Count == 0) { Status.Text = "合集没有可访问的视频。"; return; }
             Status.Text = $"合集共 {collection.Count} 个视频";
-            new BatchWindow(api, captured, collection, preferredVideo, preferredAudio).Show();
+            if (ParseBatch?.CanLeave() != false)
+                ShowParseBatch(new BatchView(api, captured, collection, preferredVideo, preferredAudio), "合集批量下载");
         }
         catch (Exception ex) { Status.Text = "读取合集失败：" + ex.Message; }
         finally { loadingCollection = false; UpdateDownloadAvailability(); }

@@ -14,12 +14,12 @@ var fallbackHandler = new UpdateFixtureHandler((request, _) =>
     if (request.RequestUri!.Host == "api.github.com") return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.BadGateway));
     if (request.RequestUri.Host == "gh.dpik.top") return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent("invalid") });
     if (request.RequestUri.Host == "gh-proxy.com") { var redirect = new HttpResponseMessage(System.Net.HttpStatusCode.Redirect); redirect.Headers.Location = new Uri("https://evil.example/releases"); return Task.FromResult(redirect); }
-    return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent(releaseJson.Replace("beta2", "beta5")) });
+    return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent(releaseJson.Replace("beta2", "v1.1.0")) });
 });
 using (var client = new HttpClient(fallbackHandler))
 {
     var checkedRelease = await new UpdateChecker(client, TimeSpan.FromSeconds(1)).CheckAsync("Asia/Shanghai");
-    if (checkedRelease?.Version != "beta5" || !fallbackHandler.Hosts.SequenceEqual(["api.github.com", "gh.dpik.top", "gh-proxy.com", "hk.gh-proxy.com"]) || fallbackHandler.SentCookie) throw new Exception("Update mirror fallback, ordering or credential isolation failed");
+    if (checkedRelease?.Version != "v1.1.0" || !fallbackHandler.Hosts.SequenceEqual(["api.github.com", "gh.dpik.top", "gh-proxy.com", "hk.gh-proxy.com"]) || fallbackHandler.SentCookie) throw new Exception("Update mirror fallback, ordering or credential isolation failed");
 }
 var failureHandler = new UpdateFixtureHandler((_, _) => Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.ServiceUnavailable)));
 using (var client = new HttpClient(failureHandler))

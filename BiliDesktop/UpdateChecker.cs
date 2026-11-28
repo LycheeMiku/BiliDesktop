@@ -9,7 +9,7 @@ namespace BiliDesktop;
 
 public static class AppVersion
 {
-    public const string Current = "beta4";
+    public const string Current = "v1.0.0";
 }
 
 public record AvailableRelease(string Version, DateTimeOffset PublishedAt, string Notes)
@@ -23,10 +23,10 @@ public sealed class UpdateChecker
     private const string ApiUrl = "https://api.github.com/repos/LycheeMiku/BiliDesktop/releases?per_page=100";
     private static readonly string[] Mirrors = ["https://gh.dpik.top", "https://gh-proxy.com", "https://hk.gh-proxy.com", "https://edgeone.gh-proxy.com"];
     private static readonly HashSet<string> AllowedRedirectHosts = new(StringComparer.OrdinalIgnoreCase) { "api.github.com", "gh.dpik.top", "gh-proxy.com", "hk.gh-proxy.com", "edgeone.gh-proxy.com", "hk.gh-proxy.org", "edgeone.gh-proxy.org" };
-    private static readonly HttpClient SharedClient = new(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false }) { Timeout = Timeout.InfiniteTimeSpan };
+    private static readonly HttpClient SharedClient = new(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false, AutomaticDecompression = DecompressionMethods.All }) { Timeout = Timeout.InfiniteTimeSpan };
     private readonly HttpClient client;
     private readonly TimeSpan endpointTimeout;
-    public UpdateChecker() : this(SharedClient, TimeSpan.FromSeconds(8)) { }
+    public UpdateChecker() : this(SharedClient, TimeSpan.FromSeconds(12)) { }
     internal UpdateChecker(HttpClient client, TimeSpan endpointTimeout) { this.client = client; this.endpointTimeout = endpointTimeout; }
     public static bool IsMainlandTimeZone(string id) => id.Equals("China Standard Time", StringComparison.OrdinalIgnoreCase) || id.Equals("Xinjiang Standard Time", StringComparison.OrdinalIgnoreCase) || id.Equals("Asia/Shanghai", StringComparison.OrdinalIgnoreCase) || id.Equals("Asia/Chongqing", StringComparison.OrdinalIgnoreCase) || id.Equals("Asia/Chungking", StringComparison.OrdinalIgnoreCase) || id.Equals("Asia/Harbin", StringComparison.OrdinalIgnoreCase) || id.Equals("Asia/Urumqi", StringComparison.OrdinalIgnoreCase) || id.Equals("Asia/Kashgar", StringComparison.OrdinalIgnoreCase);
     internal static IReadOnlyList<Uri> Sources(string zone) => new[] { new Uri(ApiUrl) }.Concat(IsMainlandTimeZone(zone) ? Mirrors.Select(x => new Uri(x + "/" + ApiUrl)) : []).ToArray();

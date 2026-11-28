@@ -16,10 +16,4 @@ internal static class WindowCoordinator
         ShowOrActivate(window);
         return window;
     }
-    internal static LiveWindow ShowLive(LiveManager manager)
-    {
-        var window = Application.Current.Windows.OfType<LiveWindow>().FirstOrDefault() ?? new LiveWindow(manager);
-        ShowOrActivate(window);
-        return window;
-    }
 }

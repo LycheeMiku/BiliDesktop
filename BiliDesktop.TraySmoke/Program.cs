@@ -1,6 +1,7 @@
 using System.Windows;
 using System.Windows.Threading;
 using System.Net.Http;
+using System.IO;
 using System.IO.Pipes;
 using BiliDesktop;
 
@@ -50,6 +51,7 @@ internal static class Program
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         app.Resources["StatusConverter"] = new LocalizedStatusConverter();
         Localizer.Apply("en");
+        Localizer.RegisterStatusTracking();
         SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
         if (args.Contains("--preview-main") || args.Contains("--preview-results"))
         {
@@ -81,10 +83,15 @@ internal static class Program
             if (AppSettings.LoadUserAgent() != "legacy-agent" || AppSettings.LoadTransferOptions() != new TransferOptions(4, 32)) throw new Exception("Adding default directory discarded existing settings");
             TestStartupAndCloseToTray(liveRoot);
             TestUpdateWindows(args.Contains("--render-update"));
+            TestAccountSwitching(liveRoot, args.Contains("--render-account"));
             var apiFixture = new MainWindowApiFixture(); var fixtureApi = new BiliApi(apiFixture);
-            var mainWindow = new MainWindow(fixtureApi, false) { ShowInTaskbar = false, ShowActivated = false };
-            if (mainWindow.FindName("Connections") is not null || ((System.Windows.FrameworkElement)mainWindow.FindName("ResultsPanel")).Visibility != Visibility.Collapsed || ((System.Windows.Controls.Expander)mainWindow.FindName("AccountExpander")).IsExpanded || !Equals(((System.Windows.Controls.Button)mainWindow.FindName("LiveButton")).Content, Localizer.Translate("直播录制"))) throw new Exception("Main window initially exposes settings, results or an incorrectly named live action");
-            if (System.Windows.Controls.Grid.GetRow((System.Windows.FrameworkElement)mainWindow.FindName("Navigation")) == System.Windows.Controls.Grid.GetRow((System.Windows.FrameworkElement)mainWindow.FindName("ParseBar"))) throw new Exception("Navigation and video parsing were not separated");
+            var keywordStore = new BackupStore(System.IO.Path.Combine(liveRoot, "keyword-window.db"));
+            var tabLiveDir = System.IO.Directory.CreateDirectory(System.IO.Path.Combine(liveRoot, "tab-live")).FullName;
+            var savedRooms = Enumerable.Range(1, 8).Select(index => new LiveRoomSetting(int.MaxValue - index, false)).ToList();
+            File.WriteAllText(System.IO.Path.Combine(tabLiveDir, "live-settings.json"), System.Text.Json.JsonSerializer.Serialize(new LivePreferences(tabLiveDir, savedRooms)));
+            var tabLiveManager = new LiveManager("", tabLiveDir);
+            var mainWindow = new MainWindow(fixtureApi, false, backupStore: keywordStore, liveManager: tabLiveManager) { ShowInTaskbar = false, ShowActivated = false };
+            if (mainWindow.FindName("Connections") is not null || mainWindow.ResultsPanel.Visibility != Visibility.Collapsed || mainWindow.AccountExpander.IsExpanded) throw new Exception("Main window initially exposes settings or results");
             var audioOptions = (AudioOptionsControl)mainWindow.FindName("AudioOptions");
             var downloadMode = (System.Windows.Controls.ComboBox)mainWindow.FindName("DownloadMode");
             if (audioOptions.Visibility != Visibility.Collapsed) throw new Exception("Audio metadata options should be hidden for video");
@@ -104,7 +111,7 @@ internal static class Program
             language.SelectedIndex = 1; Pump();
             if (AppSettings.LoadLanguage() != "en") throw new Exception("Language applied before confirmation");
             if (!settingsWindow.ApplySettings()) throw new Exception("Settings apply failed");
-            if (AppSettings.LoadLanguage() != "zh-TW" || !Equals(((System.Windows.Controls.Button)mainWindow.FindName("LiveButton")).Content, Localizer.Translate("直播录制"))) throw new Exception("Settings did not update language across windows");
+            if (AppSettings.LoadLanguage() != "zh-TW" || !Equals(mainWindow.LiveTab.Header, Localizer.Translate("直播录制"))) throw new Exception("Settings did not update the tab language");
             language.SelectedIndex = 2; if (!settingsWindow.ApplySettings()) throw new Exception("Settings apply failed"); Pump();
             var maxTasks = (System.Windows.Controls.TextBox)settingsWindow.FindName("MaxTasks");
             var unlimitedTasks = (System.Windows.Controls.CheckBox)settingsWindow.FindName("UnlimitedTasks");
@@ -156,7 +163,7 @@ internal static class Program
             if (AppSettings.LoadDownloadDirectory() != liveRoot || AppSettings.LoadUserAgent() != "BiliDesktop-UI-Fixture/2.0") throw new Exception("Saving transfer settings discarded the UA or download directory");
             mainWindow.Show(); Pump();
             TestAboutWindow(mainWindow, args.Contains("--render-about"));
-            TestIndependentMainWindows(mainWindow, apiFixture);
+            TestMainTabs(mainWindow, apiFixture, args.Contains("--render-tabs"));
             TestSingletonDownloadWindow(liveRoot);
             TestModelessQr();
             PumpUntil(TestKeywordQueueAsync(liveRoot));
@@ -167,9 +174,8 @@ internal static class Program
             PumpUntil(TestBackupRuleRemovalAsync(liveRoot));
             TestSearchPreview(args.Contains("--render-search"));
             TestFavoritesAndBackup(liveRoot);
-            var keywordStore = new BackupStore(System.IO.Path.Combine(liveRoot, "keyword-window.db"));
-            mainWindow.ShowKeywordWindow(keywordStore, () => { }, true); Pump();
-            var keywordWindow = Application.Current.Windows.OfType<KeywordWindow>().Single();
+            mainWindow.FeatureTabs.SelectedItem = mainWindow.KeywordTab; Pump();
+            var keywordWindow = (KeywordView)mainWindow.KeywordTab.Content;
             ((System.Windows.Controls.TextBox)keywordWindow.FindName("DirectoryBox")).Text = liveRoot;
             var termInput = (System.Windows.Controls.TextBox)keywordWindow.FindName("Keyword");
             var addTerm = (System.Windows.Controls.Button)keywordWindow.FindName("AddTermButton");
@@ -188,20 +194,17 @@ internal static class Program
             var peerQueue = new DownloadQueue(System.IO.Path.Combine(liveRoot, "peer-history.json"));
             var peerTasks = new DownloadQueueWindow(peerQueue) { Owner = mainWindow, ShowInTaskbar = false, ShowActivated = false };
             peerTasks.Show(); Pump();
-            if (keywordWindow.Topmost || keywordWindow.Owner is not null || !mainWindow.IsEnabled || !keywordWindow.IsEnabled || !peerTasks.IsEnabled || !IsWindowEnabled(new System.Windows.Interop.WindowInteropHelper(peerTasks).Handle)) throw new Exception("Keyword window blocks the task window or remains on top");
-            mainWindow.ShowKeywordWindow(keywordStore, () => { }, true); Pump();
-            if (Application.Current.Windows.OfType<KeywordWindow>().Count() != 1) throw new Exception("Repeated keyword action opened duplicate windows");
-            keywordWindow.Activate(); Pump(); peerTasks.Activate(); Pump();
-            if (!IsWindowEnabled(new System.Windows.Interop.WindowInteropHelper(keywordWindow).Handle) || !IsWindowEnabled(new System.Windows.Interop.WindowInteropHelper(peerTasks).Handle)) throw new Exception("Keyword and task windows cannot both be operated");
-            keywordWindow.Close(); Pump();
-            mainWindow.ShowKeywordWindow(keywordStore, () => { }, true); Pump();
-            if (Application.Current.Windows.OfType<KeywordWindow>().Count() != 1) throw new Exception("Keyword window could not be reopened");
+            if (!mainWindow.IsEnabled || !keywordWindow.IsEnabled || !peerTasks.IsEnabled || !IsWindowEnabled(new System.Windows.Interop.WindowInteropHelper(peerTasks).Handle)) throw new Exception("Keyword tab blocks the task window");
+            termInput.Text = "unfinished keyword";
+            mainWindow.FeatureTabs.SelectedItem = mainWindow.LiveTab; Pump();
+            mainWindow.FeatureTabs.SelectedItem = mainWindow.KeywordTab; Pump();
+            if (!ReferenceEquals(mainWindow.KeywordTab.Content, keywordWindow) || termInput.Text != "unfinished keyword") throw new Exception("Switching tabs discarded the keyword rule draft");
             peerTasks.Close(); Pump();
-            Console.WriteLine("Keyword window is modeless and can coexist with the enabled task window.");
+            Console.WriteLine("Keyword tab retains its draft and can coexist with the enabled task window.");
             var settingsOnClose = mainWindow.ShowSettings();
             mainWindow.Close(); Pump();
             if (Application.Current.Windows.OfType<SettingsWindow>().Contains(settingsOnClose)) throw new Exception("Closing the main window left the settings window open");
-            if (Application.Current.Windows.OfType<KeywordWindow>().Any()) throw new Exception("Closing the main window left the keyword window open");
+            if (keywordWindow.IsVisible) throw new Exception("Closing the main window left the keyword tab visible");
             var delayedFixture = new MainWindowApiFixture { BlockFirstView = true };
             var delayedWindow = new MainWindow(new BiliApi(delayedFixture), false) { ShowInTaskbar = false, ShowActivated = false };
             var earlierParse = delayedWindow.ParseVideoAsync("BV1xx411c7mD");
@@ -269,6 +272,7 @@ internal static class Program
             if (brokenQueue.HistoryWarning is null || System.IO.File.ReadAllText(brokenHistory) != "not-json") throw new Exception("Corrupt download history was overwritten or not reported");
             System.IO.File.WriteAllText(brokenHistory, "[null]");
             if (new DownloadQueue(brokenHistory).HistoryWarning is null || System.IO.File.ReadAllText(brokenHistory) != "[null]") throw new Exception("Invalid history record was not preserved");
+            PumpUntil(TestAutomaticDownloadRetryAsync(liveRoot));
             var batchVideoTask = fixtureApi.GetVideoAsync("BV1xx411c7mD"); PumpUntil(batchVideoTask);
             var batchVideo = batchVideoTask.Result;
             var partFolder = DownloadNaming.Folder(liveRoot, batchVideo); System.IO.Directory.CreateDirectory(partFolder);
@@ -276,8 +280,8 @@ internal static class Program
             var selectedAudio = new AudioStream(30280, "aac", 20, "http://example.test/audio", []);
             var existingParts = batchVideo.Pages.Select((page, index) => System.IO.Path.Combine(partFolder, DownloadNaming.BaseName(batchVideo, page, index + 1, selectedVideo, selectedAudio) + ".mp4")).ToArray();
             foreach (var path in existingParts) System.IO.File.WriteAllText(path, "existing");
-            var batchWindow = new BatchWindow(fixtureApi, null, [new CollectionVideo(batchVideo.Bvid, batchVideo.Title)], null, null, queue) { ShowInTaskbar = false, ShowActivated = false };
-            batchWindow.Show(); Pump();
+            var batchWindow = new BatchView(fixtureApi, null, [new CollectionVideo(batchVideo.Bvid, batchVideo.Title)], null, null, queue);
+            var batchHost = ShowView(batchWindow); Pump();
             var batchJobs = (System.Windows.Controls.DataGrid)batchWindow.FindName("Jobs");
             batchJobs.UpdateLayout(); batchJobs.CurrentCell = new System.Windows.Controls.DataGridCellInfo(batchJobs.Items[0], batchJobs.Columns[0]);
             if (!batchJobs.BeginEdit()) throw new Exception("Could not begin editing a batch checkbox");
@@ -300,7 +304,7 @@ internal static class Program
             ((System.Windows.Controls.Button)batchWindow.FindName("QueueButton")).RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent)); Pump();
             if (Application.Current.Windows.OfType<DownloadQueueWindow>().Count() != 1 || autoTasksWindow.WindowState == WindowState.Minimized) throw new Exception("Batch queue button did not reuse and restore the task window");
             if (existingParts.Any(path => System.IO.File.ReadAllText(path) != "existing")) throw new Exception("Batch queue overwrote an existing part");
-            batchWindow.Close(); autoTasksWindow.Close(); Pump();
+            batchHost.Close(); autoTasksWindow.Close(); Pump();
             foreach (var skipped in queue.Items.ToArray()) queue.Remove(skipped);
             Console.WriteLine("Batch collection expands parts into separate queue entries and preserves existing files.");
             Console.WriteLine("Download queue pause, cancel, retry, history and safe removal passed.");
@@ -321,17 +325,10 @@ internal static class Program
             liveManager.SetDirectory(liveRoot);
             var firstRoomId = liveManager.AddRoom("2147483647"); liveManager.ToggleAuto(firstRoomId);
             var secondRoomId = liveManager.AddRoom("2147483646"); liveManager.ToggleAuto(secondRoomId);
-            var liveSingleton = WindowCoordinator.ShowLive(liveManager); Pump();
-            liveSingleton.WindowState = WindowState.Minimized;
-            if (!ReferenceEquals(liveSingleton, WindowCoordinator.ShowLive(liveManager)) || liveSingleton.WindowState == WindowState.Minimized || liveSingleton.Topmost || Application.Current.Windows.OfType<LiveWindow>().Count() != 1) throw new Exception("Live window was not reused and restored");
-            liveSingleton.Close(); Pump();
-            var reopenedLive = WindowCoordinator.ShowLive(liveManager); Pump();
-            if (ReferenceEquals(liveSingleton, reopenedLive) || Application.Current.Windows.OfType<LiveWindow>().Count() != 1) throw new Exception("Closed live window was not recreated");
-            reopenedLive.Close(); Pump();
             string? openedLiveFolder = null;
-            var liveWindow = new LiveWindow(liveManager, path => openedLiveFolder = path) { ShowInTaskbar = false, ShowActivated = false };
-            liveWindow.Show(); Pump();
-            typeof(LiveWindow).GetMethod("Events_Click", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(liveWindow, [liveWindow, new RoutedEventArgs()]); Pump();
+            var liveWindow = new LiveView(liveManager, path => openedLiveFolder = path);
+            var liveHost = ShowView(liveWindow); Pump();
+            typeof(LiveView).GetMethod("Events_Click", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(liveWindow, [liveWindow, new RoutedEventArgs()]); Pump();
             var eventsWindow = Application.Current.Windows.OfType<LiveEventsWindow>().Single();
             if (eventsWindow.Owner is not null || eventsWindow.Topmost || !liveWindow.IsEnabled || !eventsWindow.IsEnabled) throw new Exception("Live records window blocks live controls");
             eventsWindow.Close(); Pump();
@@ -367,7 +364,7 @@ internal static class Program
             if (liveManager.Rooms().Any(room => room.AutoRecord)) throw new Exception("Second checked-room action did not toggle back");
             PumpUntil(Task.Delay(2300));
             if (!ReferenceEquals(roomGrid.SelectedItem, firstRow) || !ReferenceEquals(roomGrid.Items[0], firstRow) || !firstRow.IsChecked || !secondRow.IsChecked) throw new Exception("Live room selection or checkbox was lost during refresh");
-            var selectedIds = (Guid[])typeof(LiveWindow).GetMethod("SelectedIds", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(liveWindow, null)!;
+            var selectedIds = (Guid[])typeof(LiveView).GetMethod("SelectedIds", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(liveWindow, null)!;
             if (!selectedIds.ToHashSet().SetEquals([firstRoomId, secondRoomId])) throw new Exception("Checked live rooms were not selected for actions");
             var mode = (System.Windows.Controls.ComboBox)liveWindow.FindName("ModeBox");
             var modeDescription = (System.Windows.Controls.TextBlock)liveWindow.FindName("ModeDescription");
@@ -379,17 +376,17 @@ internal static class Program
             if (!priority.Text.StartsWith("hevc30000,avc30000", StringComparison.Ordinal)) throw new Exception("Codec preset did not update priority");
             ((System.Windows.Controls.Button)liveWindow.FindName("SaveOptionsButton")).RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
             if (liveManager.Options.Mode != BililiveRecorder.Core.Config.RecordMode.RawData || !liveManager.Options.Quality.StartsWith("hevc30000", StringComparison.Ordinal)) throw new Exception("Live settings UI did not apply choices");
-            liveWindow.Close(); Pump();
+            liveHost.Close(); Pump();
             liveManager.SetOptions(liveManager.Options with { Quality = "hevc400,avc150" });
-            var customWindow = new LiveWindow(liveManager) { ShowInTaskbar = false, ShowActivated = false };
-            customWindow.Show(); Pump();
+            var customWindow = new LiveView(liveManager);
+            var customHost = ShowView(customWindow); Pump();
             var customQuality = (System.Windows.Controls.ComboBox)customWindow.FindName("QualityBox");
             var customCodec = (System.Windows.Controls.ComboBox)customWindow.FindName("CodecBox");
             var customPriority = (System.Windows.Controls.TextBox)customWindow.FindName("PriorityBox");
             if (customQuality.SelectedIndex != -1 || customCodec.SelectedIndex != -1 || customPriority.Text != "hevc400,avc150") throw new Exception("Custom priority was misrepresented as a preset");
             customQuality.SelectedIndex = 2; customCodec.SelectedIndex = 1;
             if (!customPriority.Text.StartsWith("hevc20000,avc20000", StringComparison.Ordinal)) throw new Exception("Custom priority could not be replaced by a preset");
-            customWindow.Close(); Pump();
+            customHost.Close(); Pump();
             Console.WriteLine("Live status text, bandwidth and rate, folder action, stable selection and multi-room actions passed.");
         }
         finally { AppSettings.FileNameOverride = null; System.IO.Directory.Delete(liveRoot, true); }
@@ -509,21 +506,261 @@ internal static class Program
         if (item?.State != DownloadState.Completed || !System.IO.File.Exists(path) || new System.IO.FileInfo(path).Length == 0) throw new Exception("Automatic queued output missing");
         queue.Remove(item);
     }
-    private static void TestIndependentMainWindows(MainWindow main, MainWindowApiFixture fixture)
+    private static Window ShowView(FrameworkElement view)
     {
+        var host = new Window { Content = view, Width = 1050, Height = 650, ShowInTaskbar = false, ShowActivated = false };
+        if (view is IDisposable resource) host.Closed += (_, _) => resource.Dispose();
+        host.Show(); return host;
+    }
+    private static void TestMainTabs(MainWindow main, MainWindowApiFixture fixture, bool render)
+    {
+        var tabs = main.FeatureTabs;
+        var headers = new[] { "视频解析", "搜索视频", "搜索 UP 主", "收藏夹", "关键词查找", "直播录制" };
+        if (tabs.Items.Count != headers.Length || tabs.SelectedItem != main.ParseTab) throw new Exception("The main window did not start on the first of six tabs");
+        foreach (var language in new[] { "zh-CN", "zh-TW", "en" })
+        {
+            Localizer.Apply(language); Pump();
+            if (!tabs.Items.Cast<System.Windows.Controls.TabItem>().Select(tab => tab.Header).SequenceEqual(headers.Select(Localizer.Translate)))
+                throw new Exception("The main tab labels are incorrect or did not follow the language");
+        }
+        var openWindows = Application.Current.Windows.Count;
+        foreach (var tab in tabs.Items.Cast<System.Windows.Controls.TabItem>())
+        {
+            tabs.SelectedItem = tab; Pump();
+            if (tab.Content is not FrameworkElement view || Window.GetWindow(view) != main || !view.IsVisible || Application.Current.Windows.Count != openWindows)
+                throw new Exception($"The {tab.Header} tab did not display inside the main window");
+        }
+        var liveView = (LiveView)main.LiveTab.Content;
+        var liveInput = (System.Windows.Controls.TextBox)liveView.FindName("Input");
+        liveInput.Text = "12345";
+        tabs.SelectedItem = main.SearchTab; Pump();
+        var search = (SearchView)main.SearchTab.Content;
         void Click(string method) => typeof(MainWindow).GetMethod(method, System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(main, [main, new RoutedEventArgs()]);
-        Click("Search_Click"); Click("DownloadQueue_Click"); Click("Favorites_Click"); Click("Uploader_Click"); Click("Qr_Click"); Pump();
-        var search = Application.Current.Windows.OfType<SearchWindow>().Single();
-        var peers = new Window[] { search, Application.Current.Windows.OfType<DownloadQueueWindow>().Single(), Application.Current.Windows.OfType<BackupWindow>().Single(), Application.Current.Windows.OfType<UploaderWindow>().Single(), Application.Current.Windows.OfType<QrWindow>().Single() };
+        Click("DownloadQueue_Click"); Click("Qr_Click"); Pump();
+        var peers = new Window[] { Application.Current.Windows.OfType<DownloadQueueWindow>().Single(), Application.Current.Windows.OfType<QrWindow>().Single() };
         if (!main.IsEnabled || peers.Any(w => w.Owner is not null || w.Topmost || !w.IsEnabled || !IsWindowEnabled(new System.Windows.Interop.WindowInteropHelper(w).Handle))) throw new Exception("Application windows are modal or always above their parent");
         ((System.Windows.Controls.TextBox)search.FindName("Keyword")).Text = "cat";
         ((System.Windows.Controls.Button)search.FindName("SearchButton")).RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
         var results = (System.Windows.Controls.ListBox)search.FindName("Results"); PumpUntil(WaitForAsync(() => results.Items.Count == 1));
         results.SelectedIndex = 0; var before = fixture.ViewRequests;
-        typeof(SearchWindow).GetMethod("Open_Click", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(search, [search, new RoutedEventArgs()]);
+        typeof(SearchView).GetMethod("Open_Click", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(search, [search, new RoutedEventArgs()]);
         PumpUntil(WaitForAsync(() => fixture.ViewRequests > before && ((System.Windows.Controls.TextBox)main.FindName("Input")).Text == "BV1xx411c7mD"));
-        foreach (var peer in peers.Where(w => !ReferenceEquals(w, search))) peer.Close(); Pump();
-        Console.WriteLine("Application windows are independent, and modeless search still selects and parses a video.");
+        Pump();
+        if (tabs.SelectedItem != main.ParseTab || !main.ParseForm.IsVisible) throw new Exception("Opening a search result did not select the video parsing tab");
+        main.BatchButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent)); Pump();
+        if (main.ParseBatchHost.Content is not BatchView batch || Window.GetWindow(batch) != main || ((System.Windows.Controls.DataGrid)batch.FindName("Jobs")).Items.Count != 2)
+            throw new Exception("Multipart selection did not appear in the video parsing tab");
+        main.ParseBackButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent)); Pump();
+        if (!main.ResultsPanel.IsVisible || main.Input.Text != "BV1xx411c7mD") throw new Exception("Returning from multipart selection lost the parsed video");
+        tabs.SelectedItem = main.SearchTab; Pump();
+        if (!ReferenceEquals(main.SearchTab.Content, search) || results.SelectedIndex != 0 || results.Items.Count != 1) throw new Exception("Switching tabs lost search results or selection");
+        tabs.SelectedItem = main.LiveTab; Pump();
+        if (!ReferenceEquals(main.LiveTab.Content, liveView) || liveInput.Text != "12345") throw new Exception("Switching tabs lost the pending live room input");
+        foreach (var peer in peers) peer.Close(); Pump();
+        TestLiveListLayout(main, liveView, render);
+        if (render)
+        {
+            var directory = System.IO.Directory.CreateDirectory(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "BiliDesktop-tab-preview")).FullName;
+            main.Width = main.MinWidth; main.Height = main.MinHeight;
+            Localizer.Apply("zh-CN");
+            for (var i = 0; i < tabs.Items.Count; i++)
+            {
+                tabs.SelectedIndex = i; Pump(); main.UpdateLayout();
+                SaveTabPreview(main, $"tab-{i + 1}.png");
+            }
+            Localizer.Apply("en");
+            Console.WriteLine("Tab previews: " + directory);
+        }
+        tabs.SelectedItem = main.ParseTab; Pump();
+        Console.WriteLine("All six feature tabs, localization, embedded batch selection and search-to-parse navigation passed.");
+    }
+    private static void SaveTabPreview(MainWindow main, string name)
+    {
+        var directory = System.IO.Directory.CreateDirectory(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "BiliDesktop-tab-preview")).FullName;
+        var bitmap = new System.Windows.Media.Imaging.RenderTargetBitmap((int)main.ActualWidth, (int)main.ActualHeight, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
+        bitmap.Render(main);
+        var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
+        encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bitmap));
+        using var file = File.Create(System.IO.Path.Combine(directory, name));
+        encoder.Save(file);
+    }
+    private static void TestLiveListLayout(MainWindow main, LiveView liveView, bool render)
+    {
+        var width = main.Width;
+        var height = main.Height;
+        var rooms = (System.Windows.Controls.DataGrid)liveView.FindName("Rooms");
+        var settings = (System.Windows.Controls.Expander)liveView.FindName("RecordingSettings");
+        try
+        {
+            main.Width = main.MinWidth;
+            main.Height = main.MinHeight;
+            main.AccountExpander.IsExpanded = true;
+            settings.IsExpanded = true;
+            Pump(); main.UpdateLayout();
+
+            if (rooms.Items.Count != 8) throw new Exception("Saved livestream rooms were not loaded");
+            if (rooms.ItemContainerGenerator.ContainerFromIndex(1) is not System.Windows.Controls.DataGridRow { ActualHeight: > 0 } secondRow ||
+                secondRow.TranslatePoint(new Point(0, secondRow.ActualHeight), rooms).Y > rooms.ActualHeight ||
+                secondRow.TranslatePoint(new Point(0, secondRow.ActualHeight), liveView).Y > liveView.ActualHeight)
+                throw new Exception($"Expanded account and recording settings hid the livestream rows (list height {rooms.ActualHeight:F0})");
+
+            if (render) SaveTabPreview(main, "live-panels-expanded.png");
+            var optionsScroll = (System.Windows.Controls.ScrollViewer)liveView.FindName("RecordingSettingsScroll");
+            if (optionsScroll.ViewportHeight < 20 || optionsScroll.ScrollableHeight <= 0)
+                throw new Exception($"Recording settings are not scrollable at minimum window size (viewport {optionsScroll.ViewportHeight:F0}, extent {optionsScroll.ExtentHeight:F0})");
+            optionsScroll.ScrollToBottom();
+            rooms.ScrollIntoView(rooms.Items[^1]);
+            Pump(); main.UpdateLayout();
+            if (optionsScroll.VerticalOffset <= 0 ||
+                rooms.ItemContainerGenerator.ContainerFromIndex(rooms.Items.Count - 1) is not System.Windows.Controls.DataGridRow { ActualHeight: > 0 } lastRow ||
+                lastRow.TranslatePoint(new Point(0, lastRow.ActualHeight), rooms).Y > rooms.ActualHeight)
+                throw new Exception("The last setting and last saved room cannot be reached by scrolling");
+        }
+        finally
+        {
+            settings.IsExpanded = false;
+            main.AccountExpander.IsExpanded = false;
+            main.Width = width;
+            main.Height = height;
+            Pump();
+        }
+        Console.WriteLine("Saved live rooms remain visible at minimum window size with both panels expanded.");
+    }
+    private static void TestAccountSwitching(string root, bool render)
+    {
+        var path = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "account-fixture")).FullName, "account.dat");
+        var expiry = AccountUiFixture.Expiry;
+        CredentialStore.Save("SESSDATA=fixture-alpha", path, expiry);
+        var fixture = new AccountUiFixture();
+        var api = new BiliApi(fixture);
+        MainWindow Open(BiliApi accountApi)
+        {
+            var window = new MainWindow(accountApi, false, credentialFile: path) { ShowInTaskbar = false, ShowActivated = false };
+            window.AccountExpander.IsExpanded = true;
+            window.Show(); Pump();
+            return window;
+        }
+        void Click(System.Windows.Controls.Button button)
+        {
+            button.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+            Pump();
+        }
+        var main = Open(api);
+        if (main.FindName("RememberLogin") is not null || main.SavedAccountsBox.Items.Count != 1 ||
+            CredentialStore.LoadAccounts(path).Legacy is not null || CredentialStore.LoadCredential(path)?.Expires != expiry ||
+            !main.VerifyLoginButton.IsEnabled || !main.AddAccountButton.IsEnabled)
+            throw new Exception("Legacy sign-in was not migrated or signed-in users cannot add accounts");
+
+        void OpenAddMenu()
+        {
+            Click(main.AddAccountButton);
+            var menu = main.AddAccountButton.ContextMenu;
+            if (!menu.IsOpen || menu.PlacementTarget != main.AddAccountButton ||
+                !Equals(main.AddAccountQr.Header, Localizer.Translate("扫码登录")) ||
+                !Equals(main.AddAccountCookie.Header, Localizer.Translate("手动输入 Cookie")))
+                throw new Exception("The Add Account dropdown did not open with QR and Cookie options");
+        }
+        void ChooseAddMethod(System.Windows.Controls.MenuItem item)
+        {
+            item.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.MenuItem.ClickEvent));
+            Pump();
+            if (main.AddAccountButton.ContextMenu.IsOpen) throw new Exception("The Add Account dropdown did not close after selection");
+        }
+
+        var version = api.SessionVersion;
+        var originalStatus = main.LoginStatus.Text;
+        Click(main.VerifyLoginButton);
+        if (fixture.LastCheckedMid != 101 || api.SessionVersion != version || main.LoginStatus.Text != originalStatus ||
+            main.AccountNotice.Text != Localizer.Translate("当前登录有效。"))
+            throw new Exception("Verify did not use the existing cookie or changed the session or its expiry");
+
+        fixture.Offline = true;
+        Click(main.VerifyLoginButton);
+        if (api.SessionVersion != version || main.LoginStatus.Text != originalStatus || !main.AddAccountButton.IsEnabled || !main.VerifyLoginButton.IsEnabled)
+            throw new Exception("Transient verification error cleared the current session");
+        fixture.Offline = false;
+
+        OpenAddMenu();
+        _ = main.Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle, new Action(() =>
+        {
+            var dialog = Application.Current.Windows.OfType<CookieLoginWindow>().Single();
+            if (dialog.Owner != main || dialog.SignInButton.IsEnabled) throw new Exception("The cookie dialog does not initially require input");
+            dialog.Close();
+        }));
+        ChooseAddMethod(main.AddAccountCookie);
+        if (!main.AddAccountButton.IsEnabled || main.SavedAccountsBox.Items.Count != 1 || api.SessionVersion != version)
+            throw new Exception("Canceling the cookie dialog modified the session");
+        OpenAddMenu();
+        _ = main.Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle, new Action(() =>
+        {
+            var dialog = Application.Current.Windows.OfType<CookieLoginWindow>().Single();
+            dialog.CookieInput.Password = "Cookie: SESSDATA=fixture-beta";
+            Click(dialog.SignInButton);
+        }));
+        ChooseAddMethod(main.AddAccountCookie);
+        if (main.SavedAccountsBox.Items.Count != 2 || !main.AddAccountButton.IsEnabled || fixture.LastCheckedMid != 202 ||
+            CredentialStore.LoadAccounts(path).Saved.ActiveMid != 101 || api.SessionVersion != version ||
+            main.LoginStatus.Text != originalStatus || (main.SavedAccountsBox.SelectedItem as SavedBiliAccount)?.Mid != 202)
+            throw new Exception("Adding a second account by Cookie changed the current session or failed to save the new account");
+        Click(main.SwitchAccountButton);
+        if (!main.LoginStatus.Text.Contains("Beta", StringComparison.Ordinal) || CredentialStore.LoadAccounts(path).Saved.ActiveMid != 202)
+            throw new Exception("The newly added account could not be activated");
+
+        var alpha = main.SavedAccountsBox.Items.Cast<SavedBiliAccount>().Single(saved => saved.Mid == 101);
+        main.SavedAccountsBox.SelectedItem = alpha;
+        fixture.ExpiredMid = 101;
+        version = api.SessionVersion;
+        Click(main.SwitchAccountButton);
+        if (api.SessionVersion != version || CredentialStore.LoadAccounts(path).Saved.ActiveMid != 202 || !main.LoginStatus.Text.Contains("Beta", StringComparison.Ordinal))
+            throw new Exception("A failed switch replaced the active account");
+
+        fixture.ExpiredMid = 202;
+        Click(main.VerifyLoginButton);
+        if (!main.AddAccountButton.IsEnabled || main.VerifyLoginButton.IsEnabled || main.SavedAccountsBox.Items.Count != 2 || CredentialStore.Load(path) is not null)
+            throw new Exception("An explicit -101 response did not sign out while retaining the saved entries");
+
+        fixture.ExpiredMid = null;
+        OpenAddMenu();
+        ChooseAddMethod(main.AddAccountQr);
+        PumpUntil(WaitForAsync(() => main.VerifyLoginButton.IsEnabled));
+        if (!main.AddAccountButton.IsEnabled || CredentialStore.LoadCredential(path)?.Expires != expiry ||
+            CredentialStore.LoadAccounts(path).Saved.ActiveMid != 101 || main.SavedAccountsBox.Items.Count != 2)
+            throw new Exception("QR sign-in did not update the matching saved account and expiry");
+
+        main.SavedAccountsBox.SelectedItem = main.SavedAccountsBox.Items.Cast<SavedBiliAccount>().Single(saved => saved.Mid == 202);
+        Click(main.SwitchAccountButton);
+        if (!main.LoginStatus.Text.Contains("Beta", StringComparison.Ordinal) || api.SessionVersion <= version)
+            throw new Exception("Switching to another verified account did not update the active session");
+        version = api.SessionVersion;
+        OpenAddMenu();
+        ChooseAddMethod(main.AddAccountQr);
+        PumpUntil(WaitForAsync(() => main.AddAccountButton.IsEnabled && fixture.LastCheckedMid == 101));
+        if (fixture.QrRequests != 2 || fixture.QrSentActiveSession || api.SessionVersion != version ||
+            main.SavedAccountsBox.Items.Count != 2 || CredentialStore.LoadAccounts(path).Saved.ActiveMid != 202)
+            throw new Exception("QR did not renew a saved account independently of the active session");
+        main.Close(); Pump();
+        main = Open(new BiliApi(fixture));
+        if (main.SavedAccountsBox.Items.Count != 2 || !main.LoginStatus.Text.Contains("Beta", StringComparison.Ordinal))
+            throw new Exception("Restart did not restore the last selected account");
+        if (render)
+        {
+            Localizer.Apply("zh-CN");
+            main.Width = main.MinWidth;
+            Pump(); main.UpdateLayout();
+            SaveTabPreview(main, "saved-accounts.png");
+            Localizer.Apply("en"); Pump();
+        }
+        main.SavedAccountsBox.SelectedItem = main.SavedAccountsBox.Items.Cast<SavedBiliAccount>().Single(saved => saved.Mid == 101);
+        Click(main.RemoveAccountButton);
+        if (CredentialStore.LoadAccounts(path).Saved.Accounts.Single().Mid != 202 || !main.VerifyLoginButton.IsEnabled ||
+            System.Text.Encoding.UTF8.GetString(File.ReadAllBytes(path)).Contains("fixture-beta", StringComparison.Ordinal))
+            throw new Exception("Removing a saved account affected the active account or wrote a plaintext cookie");
+        Click(main.LogoutButton);
+        if (!main.AddAccountButton.IsEnabled || main.VerifyLoginButton.IsEnabled ||
+            CredentialStore.LoadAccounts(path).Saved.Accounts.Single().Mid != 202 || CredentialStore.Load(path) is not null)
+            throw new Exception("Sign-out did not preserve the saved account while clearing its active session");
+        main.Close(); Pump();
+        Console.WriteLine("Adding accounts while signed in, QR isolation, encrypted storage, account switching and restart passed.");
     }
     private static void TestAboutWindow(MainWindow main, bool render)
     {
@@ -586,7 +823,7 @@ internal static class Program
     }
     private static void TestUpdateWindows(bool render)
     {
-        var release = new AvailableRelease("beta5", new DateTimeOffset(2026, 10, 1, 10, 30, 0, TimeSpan.Zero), "更新一\n- 更新二");
+        var release = new AvailableRelease("v1.1.0", new DateTimeOffset(2026, 10, 1, 10, 30, 0, TimeSpan.Zero), "更新一\n- 更新二");
         var opened = new List<Uri>();
         var githubDialog = new UpdateWindow(release, null, uri => opened.Add(uri)) { ShowInTaskbar = false, ShowActivated = false };
         githubDialog.Show(); Pump();
@@ -624,15 +861,59 @@ internal static class Program
         if (Application.Current.Windows.OfType<UpdateWindow>().Count() != 1) throw new Exception("Repeated check opened duplicate update dialogs");
         ((System.Windows.Controls.Button)popup.FindName("LaterButton")).RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent)); Pump();
         if (popup.IsVisible || indicator.Visibility != Visibility.Visible) throw new Exception("Dismissing update did not preserve the indicator");
+        PumpUntil(window.CheckUpdatesAsync("Europe/Berlin"));
+        if (Application.Current.Windows.OfType<UpdateWindow>().Any()) throw new Exception("The same release reappeared after dismissal");
         indicator.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent)); Pump();
-        if (Application.Current.Windows.OfType<UpdateWindow>().Count() != 1) throw new Exception("Update indicator did not reopen release details");
+        var reopened = Application.Current.Windows.OfType<UpdateWindow>().Single();
         handler.Fail = true; PumpUntil(window.CheckUpdatesAsync("Europe/Berlin"));
-        var failure = Application.Current.Windows.OfType<UpdateWindow>().Single();
-        if (failure.Title != Localizer.Translate("更新检查失败") || !((System.Windows.Controls.TextBox)failure.FindName("Notes")).Text.Contains("failed", StringComparison.OrdinalIgnoreCase) || ((System.Windows.Controls.Button)failure.FindName("GithubButton")).Visibility != Visibility.Collapsed || indicator.Visibility != Visibility.Visible) throw new Exception("Update failure was not reported or erased a known update");
+        if (Application.Current.Windows.OfType<UpdateWindow>().Single() != reopened || reopened.Title != Localizer.Translate("发现新版本") || indicator.Visibility != Visibility.Visible) throw new Exception("Update failure replaced a known release");
         handler.Fail = false; handler.Empty = true; PumpUntil(window.CheckUpdatesAsync("Europe/Berlin")); Pump();
         if (indicator.Visibility != Visibility.Collapsed || Application.Current.Windows.OfType<UpdateWindow>().Any()) throw new Exception("An empty release list was not treated as successful without updates");
+        handler.Fail = true;
+        PumpUntil(window.CheckUpdatesAsync("Europe/Berlin"));
+        PumpUntil(window.CheckUpdatesAsync("Europe/Berlin"));
+        if (Application.Current.Windows.OfType<UpdateWindow>().Any() || indicator.Visibility != Visibility.Visible || !Equals(indicator.Content, Localizer.Translate("重试更新检查"))) throw new Exception("Repeated update failures must offer retry without a popup");
+        handler.Fail = false;
+        indicator.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent)); Pump();
+        if (Application.Current.Windows.OfType<UpdateWindow>().Any() || indicator.Visibility != Visibility.Collapsed) throw new Exception("A successful retry did not clear the failure indicator");
         window.Close(); Pump();
         Console.WriteLine("Startup and periodic update checks, indicator, release prompt, both browser targets and failure UI passed.");
+    }
+    private static async Task TestAutomaticDownloadRetryAsync(string root)
+    {
+        var history = System.IO.Path.Combine(root, "deduplicated-history.json");
+        var output = System.IO.Path.Combine(root, "retry.mp4");
+        var existing = new[] { new { Title = "Complete", Path = output }, new { Title = "Duplicate", Path = output.ToUpperInvariant() } };
+        System.IO.File.WriteAllText(history, System.Text.Json.JsonSerializer.Serialize(existing));
+        var queue = new DownloadQueue(history);
+        if (queue.Items.Count != 1 || queue.Items[0].State != DownloadState.Completed) throw new Exception("Restart did not consolidate duplicate completed history");
+
+        var gateway = new QueuedBackupGateway(new BiliApi(new MainWindowApiFixture()), queue);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        const string bvid = "BV1xx411c7mD";
+        var first = gateway.InBackupDownloadSlotAsync(async () =>
+        {
+            entered.TrySetResult();
+            await finish.Task;
+            throw new IOException("automatic test failure");
+        }, CancellationToken.None, () => true, "backup", root, 1, bvid, 42);
+        await entered.Task;
+        var concurrent = gateway.InBackupDownloadSlotAsync(() => throw new Exception("Duplicate task ran"),
+            CancellationToken.None, () => true, "backup", root, 1, bvid, 42);
+        var entry = queue.Items[0];
+        finish.SetResult();
+        try { await Task.WhenAll(first, concurrent); throw new Exception("Failure was not reported"); }
+        catch (IOException ex) when (ex.Message == "automatic test failure") { }
+        if (queue.Items.Count != 2 || entry.State != DownloadState.Failed) throw new Exception("A duplicate failure was added");
+
+        var retried = false;
+        await gateway.InBackupDownloadSlotAsync(() => { retried = true; return Task.CompletedTask; },
+            CancellationToken.None, () => true, "backup", root, 1, bvid, 42);
+        if (!retried || queue.Items.Count != 2 || !ReferenceEquals(queue.Items[0], entry) || entry.State != DownloadState.Skipped)
+            throw new Exception("Automatic retry did not reuse its row and refresh the work");
+        var reopened = new DownloadQueue(history);
+        if (reopened.Items.Count != 1 || reopened.Items[0].State != DownloadState.Completed) throw new Exception("Restart restored a failed or skipped task");
     }
     private static void TestStartupAndCloseToTray(string root)
     {
@@ -779,20 +1060,21 @@ internal static class Program
     private static async Task TestBatchMetadataCancellationAsync(string root)
     {
         var summaryJobs = new[] { new BatchJob { Number = 1, Bvid = "BV0000000001", Label = "ok", Finished = true, Status = "完成" }, new BatchJob { Number = 2, Bvid = "BV0000000002", Label = "failed", Finished = true, HasError = true, Status = "完成 0，失败 1，跳过 0" }, new BatchJob { Number = 3, Bvid = "BV0000000003", Label = "stopped", Finished = true, Status = "已停止排队" } };
-        if (BatchWindow.BatchSummary(summaryJobs) != string.Format(Localizer.Translate("完成 {0}，失败 {1}，已停止 {2}"), 1, 1, 1)) throw new Exception("Batch summary misreported failed or stopped jobs");
+        if (BatchView.BatchSummary(summaryJobs) != string.Format(Localizer.Translate("完成 {0}，失败 {1}，已停止 {2}"), 1, 1, 1)) throw new Exception("Batch summary misreported failed or stopped jobs");
         var fixture = new BlockingBatchMetadataFixture();
         var queue = new DownloadQueue(System.IO.Path.Combine(root, "bounded-batch-history.json"));
         var videos = Enumerable.Range(0, 44).Select(i => new CollectionVideo("BV" + i.ToString("D10"), "fixture " + i)).ToArray();
-        var batch = new BatchWindow(new BiliApi(fixture), null, videos, null, null, queue) { ShowInTaskbar = false, ShowActivated = false };
-        batch.Show();
+        var batch = new BatchView(new BiliApi(fixture), null, videos, null, null, queue);
+        var host = ShowView(batch);
         ((System.Windows.Controls.Button)batch.FindName("Start")).RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
         await WaitForAsync(() => fixture.Active == 4);
         await Task.Delay(150);
         if (fixture.Maximum != 4 || fixture.Requests != 4 || !batch.IsRunning || queue.Items.Count != 0) throw new Exception("Batch metadata requests were not bounded before downloading");
         ((System.Windows.Controls.Button)batch.FindName("Stop")).RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
         await WaitForAsync(() => !batch.IsRunning);
-        if (fixture.Canceled != 4 || queue.Items.Count != 0) throw new Exception("Stopping the batch did not cancel pending metadata requests");
-        batch.Close();
+        if (fixture.Canceled != 4 || fixture.Requests != 4 || queue.Items.Count != 0)
+            throw new Exception($"Stopping the batch left unexpected metadata activity: {fixture.Canceled} canceled, {fixture.Requests} requested, {queue.Items.Count} downloads");
+        host.Close();
         foreach (var taskWindow in Application.Current.Windows.OfType<DownloadQueueWindow>().ToArray()) taskWindow.Close();
         Console.WriteLine("Batch metadata concurrency is bounded and blocked reads cancel promptly.");
     }
@@ -821,9 +1103,11 @@ internal static class Program
             room.GetType().GetField("streaming", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.SetValue(room, true);
         });
         var id = manager.AddRoom("2147483645"); manager.ToggleAuto(id);
-        var window = new LiveWindow(manager) { ShowInTaskbar = false, ShowActivated = false }; window.Show();
+        var window = new LiveView(manager);
+        var host = ShowView(window);
+        await Dispatcher.Yield(DispatcherPriority.ContextIdle);
         var rooms = (System.Windows.Controls.DataGrid)window.FindName("Rooms"); rooms.SelectedItem = rooms.Items[0];
-        var start = typeof(LiveWindow).GetMethod("Start_Click", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        var start = typeof(LiveView).GetMethod("Start_Click", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
         start.Invoke(window, [window, new RoutedEventArgs()]);
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
         if (((System.Windows.Controls.Button)window.FindName("StartRoomButton")).IsEnabled || ((System.Windows.Controls.Button)window.FindName("AddRoomButton")).IsEnabled || !((System.Windows.Controls.Button)window.FindName("StopRoomButton")).IsEnabled) throw new Exception("Live controls did not preserve stop while preventing overlapping requests");
@@ -832,9 +1116,11 @@ internal static class Program
         ((System.Windows.Controls.Button)window.FindName("StopRoomButton")).RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
         release.TrySetResult();
         await WaitForAsync(() => ((System.Windows.Controls.Button)window.FindName("StartRoomButton")).IsEnabled);
+        await Dispatcher.Yield(DispatcherPriority.ContextIdle);
         if (refreshedRoom is null || refreshedRoom.AutoRecordForThisSession) throw new Exception("A pending start restarted recording after stop");
-        if (((System.Windows.Controls.TextBlock)window.FindName("Status")).Text != "已请求停止录制") throw new Exception("A pending start replaced the user's stop result");
-        window.Close();
+        var stopResult = ((System.Windows.Controls.TextBlock)window.FindName("Status")).Text;
+        if (stopResult != Localizer.Translate("已请求停止录制")) throw new Exception($"A pending start replaced the user's stop result: {stopResult}");
+        host.Close();
         Console.WriteLine("Live room controls prevent overlapping operations and recover after an error.");
     }
     private static async Task TestBackupRuleRemovalAsync(string root)
@@ -848,9 +1134,9 @@ internal static class Program
         var keepFile = System.IO.Path.Combine(baseDir, "keep.mp4"); System.IO.File.WriteAllText(keepFile, "keep");
         store.MarkCompleted(keepRule.Id, "BV1xx411c7mD", 1, keepFile);
         var chosen = (BackupRemovalChoice?)null; var confirm = false; var chooseCalls = 0;
-        var window = new BackupWindow(new BiliApi(new FavoritesUiFixture()), store, () => { }, queue, _ => confirm, _ => { chooseCalls++; return chosen; }) { ShowInTaskbar = false, ShowActivated = false };
-        window.Show();
-        var dialog = new BackupRemovalDialog(window, 1);
+        var window = new FavoritesView(new BiliApi(new FavoritesUiFixture()), store, () => { }, queue, _ => confirm, _ => { chooseCalls++; return chosen; });
+        var host = ShowView(window);
+        var dialog = new BackupRemovalDialog(host, 1);
         var dialogPanel = (System.Windows.Controls.StackPanel)dialog.Content;
         var dialogButtons = ((System.Windows.Controls.WrapPanel)dialogPanel.Children[2]).Children.OfType<System.Windows.Controls.Button>().ToArray();
         if (dialogButtons.Length != 3 || !Equals(dialogButtons[0].Content, Localizer.Translate("取消下载并保留文件")) || !Equals(dialogButtons[1].Content, Localizer.Translate("取消下载并删除文件")) || !dialogButtons[2].IsCancel) throw new Exception("Backup removal file choices were not clearly presented");
@@ -876,7 +1162,7 @@ internal static class Program
         var deleteFile = System.IO.Path.Combine(baseDir, "delete.mp4"); var untracked = System.IO.Path.Combine(baseDir, "untracked.mp4");
         System.IO.File.WriteAllText(deleteFile, "delete"); System.IO.File.WriteAllText(untracked, "keep");
         store.MarkCompleted(deleteRule.Id, "BV1xx411c7mD", 2, deleteFile); store.RecordFavoriteFile(123, 3002, "BV1xx411c7mD", 2, deleteFile);
-        typeof(BackupWindow).GetMethod("RefreshRules", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(window, null);
+        typeof(FavoritesView).GetMethod("RefreshRules", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(window, null);
         grid.SelectedItem = grid.Items[0]; chosen = BackupRemovalChoice.DeleteFiles;
         button.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
         await WaitForAsync(() => store.List().Count == 0);
@@ -884,7 +1170,7 @@ internal static class Program
         store.Add(123, new FavoriteFolder(3003, "unsafe", 1), baseDir, 5);
         var unsafeRule = store.List().Single(); var outsideFile = System.IO.Path.Combine(outsideDir, "outside.mp4"); System.IO.File.WriteAllText(outsideFile, "outside");
         store.MarkCompleted(unsafeRule.Id, "BV1xx411c7mD", 3, outsideFile);
-        typeof(BackupWindow).GetMethod("RefreshRules", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(window, null);
+        typeof(FavoritesView).GetMethod("RefreshRules", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(window, null);
         grid.SelectedItem = grid.Items[0]; button.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
         await WaitForAsync(() => !store.List().Single().Enabled);
         if (!System.IO.File.Exists(outsideFile) || store.List().Count != 1 || !((System.Windows.Controls.TextBlock)window.FindName("Status")).Text.Contains("outside.mp4")) throw new Exception("Unsafe recorded path was deleted or failure was not reported");
@@ -900,15 +1186,15 @@ internal static class Program
         checkingGateway.CheckRelease.TrySetResult(true);
         await running;
         if (checkingGateway.DownloadAttempts != 0 || store.List().Count != 0 || !System.IO.File.Exists(checkingFile)) throw new Exception("Backup continued to enqueue after a rule was removed during file validation");
-        unrelated.Cancel(); await unrelated.Completion; window.Close();
+        unrelated.Cancel(); await unrelated.Completion; host.Close();
         Console.WriteLine("Backup deletion confirmations, cancellation, file choices, retry guards and unsafe-path protection passed.");
     }
     private static void TestFavoritesAndBackup(string root)
     {
         var store = new BackupStore(System.IO.Path.Combine(root, "favorites-unified.db"));
         var triggerCount = 0; var api = new BiliApi(new FavoritesUiFixture());
-        var window = new BackupWindow(api, store, () => triggerCount++) { ShowInTaskbar = false, ShowActivated = false };
-        window.Show(); Pump();
+        var window = new FavoritesView(api, store, () => triggerCount++);
+        var host = ShowView(window); Pump();
         ((System.Windows.Controls.TextBox)window.FindName("DirectoryBox")).Text = root;
         var group = (System.Windows.Controls.GroupBox)window.FindName("BackupGroup");
         var selectedButton = (System.Windows.Controls.Button)window.FindName("AddSelected");
@@ -928,12 +1214,14 @@ internal static class Program
         ((System.Windows.Controls.Button)window.FindName("ToggleRule")).RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
         if (store.List().Single().Enabled) throw new Exception("Unified favorites window did not pause backup rule");
         PumpUntil(window.FetchFolderAsync());
-        var batch = Application.Current.Windows.OfType<BatchWindow>().SingleOrDefault();
-        if (batch is null || batch.Owner is not null || !window.IsEnabled || ((System.Windows.Controls.DataGrid)batch.FindName("Jobs")).Items.Count != 1) throw new Exception("Unified favorites window did not open independent batch video selection");
+        var batch = window.Batch;
+        Pump();
+        if (batch is null || Window.GetWindow(batch) != host || !window.IsEnabled || ((System.Windows.Controls.DataGrid)batch.FindName("Jobs")).Items.Count != 1) throw new Exception("Favorites did not show the batch video selection inline");
         ((System.Windows.Controls.Button)batch.FindName("Start")).RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
         PumpUntil(WaitForAsync(() => !batch.IsRunning));
         if (!System.IO.Directory.Exists(BackupEngine.FolderDirectory(root, "Created folder", 456))) throw new Exception("Manual favorites download did not create its dedicated folder");
-        batch.Close(); Pump();
+        ((System.Windows.Controls.Button)window.FindName("BackButton")).RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent)); Pump();
+        if (!group.IsVisible || window.Batch is not null) throw new Exception("Returning from the favorites batch did not restore backup rules");
         foreach (var taskWindow in Application.Current.Windows.OfType<DownloadQueueWindow>().ToArray()) taskWindow.Close();
         ((System.Windows.Controls.ComboBox)window.FindName("FolderKind")).SelectedIndex = 1;
         PumpUntil(window.LoadFoldersAsync());
@@ -947,13 +1235,13 @@ internal static class Program
         if (rules.Items.Cast<BackupRuleRow>().Any(row => !row.IsChecked) || rules.Columns.OfType<System.Windows.Controls.DataGridCheckBoxColumn>().Any()) throw new Exception("Backup rule selection or enabled-state display failed");
         ((System.Windows.Controls.Button)window.FindName("ToggleRule")).RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
         if (rules.Items.Cast<BackupRuleRow>().Any(row => !row.IsChecked) || store.List().Single(r => r.FolderId == 456).Enabled == false || store.List().Single(r => r.FolderId == 789).Enabled) throw new Exception("Checked backup rules were not retained or toggled");
-        window.Close(); Pump();
-        var fallback = new BackupWindow(api, null, () => { }) { ShowInTaskbar = false, ShowActivated = false };
-        fallback.Show(); Pump();
+        host.Close(); Pump();
+        var fallback = new FavoritesView(api, null, () => { });
+        var fallbackHost = ShowView(fallback); Pump();
         PumpUntil(WaitForAsync(() => ((System.Windows.Controls.ComboBox)fallback.FindName("Folders")).Items.Count == 1));
         if (((System.Windows.Controls.Button)fallback.FindName("Fetch")).IsEnabled == false || ((System.Windows.Controls.Button)fallback.FindName("AddSelected")).IsEnabled) throw new Exception("Favorites browsing did not remain available without backup storage");
-        fallback.Close(); Pump();
-        Console.WriteLine("Unified favorites and backup window loads both folder kinds, opens downloads and manages backup rules.");
+        fallbackHost.Close(); Pump();
+        Console.WriteLine("Favorites tab loads both folder kinds, shows downloads inline and manages backup rules.");
     }
     private static void TestBatchQueueActions(string root)
     {
@@ -1008,8 +1296,9 @@ internal static class Program
     }
     private static void TestSearchPreview(bool render)
     {
-        var fixture = new SearchUiFixture(); var window = new SearchWindow(new BiliApi(fixture)) { ShowInTaskbar = false, ShowActivated = false };
-        window.Show(); Pump();
+        var fixture = new SearchUiFixture(); var main = new MainWindow(new BiliApi(fixture), false) { ShowInTaskbar = false, ShowActivated = false };
+        main.Show(); main.FeatureTabs.SelectedItem = main.SearchTab; Pump();
+        var window = (SearchView)main.SearchTab.Content;
         ((System.Windows.Controls.TextBox)window.FindName("Keyword")).Text = "fixture";
         ((System.Windows.Controls.Button)window.FindName("SearchButton")).RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
         var results = (System.Windows.Controls.ListBox)window.FindName("Results");
@@ -1027,20 +1316,14 @@ internal static class Program
         PumpUntil(WaitForAsync(() => title.Text == "Detailed second video" && stats.Text.Contains("456", StringComparison.Ordinal)));
         if (!description.Text.Contains("Full description", StringComparison.Ordinal) || !fixture.DetailCanceled) throw new Exception("Video details or stale selection cancellation failed");
         if (((System.Windows.Documents.Run)window.FindName("AuthorName")).Text != "creator" || !authorLink.IsEnabled) throw new Exception("Creator hyperlink did not show the detail author");
-        var sawUploader = false; var sawBatch = false; var polls = 0;
-        var inspect = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
-        inspect.Tick += (_, _) =>
-        {
-            polls++;
-            var uploader = Application.Current.Windows.OfType<UploaderWindow>().SingleOrDefault();
-            if (uploader is not null) sawUploader |= uploader.Owner is null && !uploader.Topmost && window.IsEnabled && ((System.Windows.Controls.TextBox)uploader.FindName("Input")).Text == "777";
-            var batch = Application.Current.Windows.OfType<BatchWindow>().SingleOrDefault();
-            if (batch is not null) { sawBatch = batch.Owner is null && !batch.Topmost && uploader?.IsEnabled == true && ((System.Windows.Controls.DataGrid)batch.FindName("Jobs")).Items.Count == 1; batch.Close(); uploader?.Close(); inspect.Stop(); }
-            else if (polls > 100) { uploader?.Close(); inspect.Stop(); }
-        };
-        inspect.Start(); authorLink.RaiseEvent(new RoutedEventArgs(System.Windows.Documents.Hyperlink.ClickEvent));
-        PumpUntil(WaitForAsync(() => sawBatch || polls > 100)); inspect.Stop();
-        if (!sawUploader || !sawBatch || fixture.UploaderMid != 777) throw new Exception("Creator link did not open and query the correct uploader's batch videos");
+        var popupCount = Application.Current.Windows.Count;
+        authorLink.RaiseEvent(new RoutedEventArgs(System.Windows.Documents.Hyperlink.ClickEvent));
+        PumpUntil(WaitForAsync(() => main.UploaderTab.Content is UploaderView { Batch: not null }));
+        Pump();
+        var uploader = (UploaderView)main.UploaderTab.Content;
+        if (main.FeatureTabs.SelectedItem != main.UploaderTab || Window.GetWindow(uploader.Batch!) != main || ((System.Windows.Controls.DataGrid)uploader.Batch!.FindName("Jobs")).Items.Count != 1 ||
+            uploader.Input.Text != "777" || fixture.UploaderMid != 777 || Application.Current.Windows.Count != popupCount) throw new Exception("Creator link did not query and display results in the creator tab");
+        main.FeatureTabs.SelectedItem = main.SearchTab; Pump();
         if (render)
         {
             window.UpdateLayout();
@@ -1055,7 +1338,7 @@ internal static class Program
         var current = (SearchResultItem)results.Items[0];
         results.SelectedIndex = 0; PumpUntil(WaitForAsync(() => title.Text == "No creator UID"));
         if (authorLink.IsEnabled) throw new Exception("Creator link allowed navigation without a valid UID");
-        window.Close(); Pump();
+        main.Close(); Pump();
         if (current.Preview is not null || fixture.CoverSentCookie) throw new Exception("Closing did not release previews or sent cookies to a cover host");
         Console.WriteLine("Search cover previews, views, details, rapid selection and current-page image cleanup passed.");
     }
@@ -1120,7 +1403,7 @@ sealed class UpdateUiFixture : HttpMessageHandler
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         Calls++;
-        return Task.FromResult(Fail ? new HttpResponseMessage(System.Net.HttpStatusCode.ServiceUnavailable) : new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent(Empty ? "[]" : """[{"tag_name":"beta5","draft":false,"prerelease":true,"published_at":"2026-10-01T10:30:00Z","body":"release notes"}]""") });
+        return Task.FromResult(Fail ? new HttpResponseMessage(System.Net.HttpStatusCode.ServiceUnavailable) : new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent(Empty ? "[]" : """[{"tag_name":"v1.1.0","draft":false,"prerelease":false,"published_at":"2026-10-01T10:30:00Z","body":"release notes"}]""") });
     }
 }
 
@@ -1190,6 +1473,49 @@ sealed class SearchUiFixture : HttpMessageHandler
             _ => throw new InvalidOperationException("Unexpected fixture request: " + path)
         };
         return new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent(json) };
+    }
+}
+
+sealed class AccountUiFixture : HttpMessageHandler
+{
+    public static DateTimeOffset Expiry { get; } = new(DateTime.UtcNow.Date.AddYears(1), TimeSpan.Zero);
+    public long? ExpiredMid { get; set; }
+    public bool Offline { get; set; }
+    public long LastCheckedMid { get; private set; }
+    public int QrRequests { get; private set; }
+    public bool QrSentActiveSession { get; private set; }
+
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        var path = request.RequestUri!.AbsolutePath;
+        if (path == "/x/frontend/finger/spi") return Reply("""{"code":0,"data":{"b_3":"fixture-device"}}""");
+        if (path == "/x/passport-login/web/qrcode/generate")
+        {
+            QrRequests++;
+            QrSentActiveSession |= request.Headers.TryGetValues("Cookie", out var values) &&
+                values.Any(value => value.Contains("SESSDATA=", StringComparison.Ordinal));
+            return Reply("""{"code":0,"data":{"url":"https://passport.bilibili.com/fixture","qrcode_key":"fixture"}}""");
+        }
+        if (path == "/x/passport-login/web/qrcode/poll")
+        {
+            return Reply("""{"code":0,"data":{"code":0}}""", $"SESSDATA=fixture-alpha; Domain=.bilibili.com; Path=/; Expires={Expiry:R}");
+        }
+        if (path != "/x/web-interface/nav") throw new InvalidOperationException("Unexpected account fixture path");
+        if (Offline) return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.ServiceUnavailable));
+        var cookies = request.Headers.TryGetValues("Cookie", out var header) ? string.Join("; ", header) : "";
+        LastCheckedMid = cookies.Contains("SESSDATA=fixture-alpha", StringComparison.Ordinal) ? 101
+            : cookies.Contains("SESSDATA=fixture-beta", StringComparison.Ordinal) ? 202 : 0;
+        if (LastCheckedMid == 0 || LastCheckedMid == ExpiredMid) return Reply("""{"code":-101,"message":"未登录"}""");
+        return Reply(LastCheckedMid == 101
+            ? """{"code":0,"data":{"isLogin":true,"mid":101,"uname":"Alpha"}}"""
+            : """{"code":0,"data":{"isLogin":true,"mid":202,"uname":"Beta"}}""");
+    }
+
+    private static Task<HttpResponseMessage> Reply(string json, string? cookie = null)
+    {
+        var response = new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent(json) };
+        if (cookie is not null) response.Headers.TryAddWithoutValidation("Set-Cookie", cookie);
+        return Task.FromResult(response);
     }
 }
 

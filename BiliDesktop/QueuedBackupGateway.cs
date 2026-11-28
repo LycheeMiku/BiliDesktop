@@ -25,17 +25,23 @@ public sealed class QueuedBackupGateway(BiliApi api, DownloadQueue? taskQueue = 
     }
     public Task<VideoSearchPage> SearchAsync(string keyword, int page) => inner.SearchAsync(keyword, page);
     public Task InDownloadSlotAsync(Func<Task> work, CancellationToken cancellation, Func<bool> canStart) => EnqueueAsync(work, cancellation, canStart, Localizer.Translate("自动下载"), AppSettings.LoadDownloadDirectory());
-    public Task InBackupDownloadSlotAsync(Func<Task> work, CancellationToken cancellation, Func<bool> canStart, string title, string directory, long ruleId) => EnqueueAsync(work, cancellation, canStart, title, directory, ruleId);
-    public Task InKeywordDownloadSlotAsync(Func<Task> work, CancellationToken cancellation, Func<bool> canStart, string title, string directory) => EnqueueAsync(work, cancellation, canStart, title, directory);
-    private async Task EnqueueAsync(Func<Task> work, CancellationToken cancellation, Func<bool> canStart, string title, string directory, long? backupRuleId = null)
+    public Task InBackupDownloadSlotAsync(Func<Task> work, CancellationToken cancellation, Func<bool> canStart, string title, string directory, long ruleId, string bvid, long cid) =>
+        EnqueueAsync(work, cancellation, canStart, title, directory, new(false, ruleId, bvid, cid, directory));
+    public Task InKeywordDownloadSlotAsync(Func<Task> work, CancellationToken cancellation, Func<bool> canStart, string title, string directory, long ruleId, string bvid, long cid) =>
+        EnqueueAsync(work, cancellation, canStart, title, directory, new(true, ruleId, bvid, cid, directory));
+    private async Task EnqueueAsync(Func<Task> work, CancellationToken cancellation, Func<bool> canStart, string title, string directory, AutomaticDownloadKey? key = null)
     {
-        var entry = (taskQueue ?? DownloadQueue.Shared).Enqueue(title, directory, async (control, progress) =>
+        async Task<string?> RunAsync(TransferControl control, IProgress<string> progress)
         {
             using var registration = cancellation.Register(control.Cancel);
             var previous = current.Value; var context = new Context(control, progress); current.Value = context;
             try { await MediaDownload.InSlotAsync(work, control.Token, canStart, control); if (context.Destination is null) control.MarkSkipped(); return context.Destination; }
             finally { current.Value = previous; }
-        }, backupRuleId);
+        }
+        var queue = taskQueue ?? DownloadQueue.Shared;
+        var entry = key is { } automatic
+            ? queue.EnqueueAutomatic(title, directory, RunAsync, automatic)
+            : queue.Enqueue(title, directory, RunAsync);
         await entry.Completion;
         cancellation.ThrowIfCancellationRequested();
         if (entry.State == DownloadState.Canceled) throw new InvalidOperationException("用户取消下载。");

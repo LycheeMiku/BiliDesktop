@@ -107,7 +107,7 @@ public sealed class KeywordEngine(BackupStore store, IKeywordGateway gateway, Fu
                         if (!File.Exists(path)) throw new IOException("下载完成后未找到输出文件。");
                         store.MarkKeywordCompleted(rule.Id, video.Bvid, part.Cid, path);
                         Interlocked.Increment(ref completed);
-                    }, cancellation, CanStart, title, KeywordPolicy.Folder(rule));
+                    }, cancellation, CanStart, title, KeywordPolicy.Folder(rule), rule.Id, video.Bvid, part.Cid);
                 }
                 catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { throw; }
                 catch (Exception ex) { RecordFailure(ex); }

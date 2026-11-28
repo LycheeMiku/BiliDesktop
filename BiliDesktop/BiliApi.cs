@@ -12,6 +12,7 @@ public record VideoPage(long Cid, string Label, string? Bvid = null, long? Episo
 public record VideoInfo(string Bvid, string Title, string Owner, string CoverUrl, IReadOnlyList<VideoPage> Pages, long? OwnerId, long? CollectionId, string? CollectionTitle = null, int? CollectionNumber = null, string? CollectionItemTitle = null);
 public record CollectionVideo(string Bvid, string Title, string? CollectionTitle = null, int? CollectionNumber = null);
 public record AccountInfo(long Mid, string Name);
+internal sealed class BiliSessionExpiredException() : InvalidOperationException("未登录或 Cookie 已失效");
 public record FavoriteFolder(long Id, string Title, int Count)
 {
     public string Label => $"{Title} · {Count}";
@@ -67,8 +68,10 @@ public sealed class BiliApi
     private string guestBuvid = "";
     private long sessionVersion;
     public long SessionVersion => Interlocked.Read(ref sessionVersion);
-    internal string RecorderCookie => guestBuvid.Length > 0 && !cookie.Split(';').Any(c => c.TrimStart().StartsWith("buvid3=", StringComparison.OrdinalIgnoreCase))
-        ? (string.IsNullOrEmpty(cookie) ? "buvid3=" + guestBuvid : cookie + "; buvid3=" + guestBuvid) : cookie;
+    internal string RecorderCookie => WithDeviceCookie(cookie);
+    private static bool HasDeviceCookie(string value) => value.Split(';').Any(c => c.TrimStart().StartsWith("buvid3=", StringComparison.OrdinalIgnoreCase));
+    private string WithDeviceCookie(string value) => guestBuvid.Length > 0 && !HasDeviceCookie(value)
+        ? (value.Length == 0 ? "buvid3=" + guestBuvid : value + "; buvid3=" + guestBuvid) : value;
 
     internal static HttpClientHandler CreateHandler() => new() { UseCookies = false, AllowAutoRedirect = false, AutomaticDecompression = DecompressionMethods.All };
     public BiliApi() : this(CreateHandler()) { }
@@ -88,14 +91,12 @@ public sealed class BiliApi
         UserAgent = value.Trim();
     }
 
-    private async Task<JsonElement> GetAsync(string url, bool allowAnonymousNav = false, Uri? referer = null, string rootProperty = "data", CancellationToken cancellation = default)
+    private async Task<JsonElement> GetAsync(string url, bool allowAnonymousNav = false, Uri? referer = null, string rootProperty = "data", CancellationToken cancellation = default, string? cookieOverride = null, bool checkAccount = false)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
         request.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
         request.Headers.Referrer = referer ?? new Uri("https://www.bilibili.com/");
-        var requestCookie = cookie;
-        if (guestBuvid.Length > 0 && !cookie.Split(';').Any(c => c.TrimStart().StartsWith("buvid3=", StringComparison.Ordinal)))
-            requestCookie = string.IsNullOrEmpty(cookie) ? "buvid3=" + guestBuvid : cookie + "; buvid3=" + guestBuvid;
+        var requestCookie = WithDeviceCookie(cookieOverride ?? cookie);
         if (requestCookie.Length > 0) request.Headers.TryAddWithoutValidation("Cookie", requestCookie);
         HttpResponseMessage response;
         try { response = await http.SendAsync(request, cancellation); }
@@ -107,6 +108,7 @@ public sealed class BiliApi
         using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellation));
         var root = doc.RootElement;
         var code = root.GetProperty("code").GetInt32();
+        if (checkAccount && code == -101) throw new BiliSessionExpiredException();
         if (code != 0 && !(allowAnonymousNav && code == -101)) throw new InvalidOperationException($"接口错误 {code}：" + (root.TryGetProperty("message", out var msg) ? msg.ToString() : "未知错误"));
         return root.GetProperty(rootProperty).Clone();
         }
@@ -115,11 +117,14 @@ public sealed class BiliApi
     public async Task<string> GetAccountAsync()
         => (await GetAccountInfoAsync()).Name;
 
-    public async Task<AccountInfo> GetAccountInfoAsync()
+    public Task<AccountInfo> GetAccountInfoAsync() => GetAccountInfoAsync(cookie, CancellationToken.None);
+
+    internal async Task<AccountInfo> GetAccountInfoAsync(string sessionCookie, CancellationToken cancellation)
     {
-        await EnsureDeviceAsync();
-        var data = await GetAsync("https://api.bilibili.com/x/web-interface/nav");
-        if (!data.GetProperty("isLogin").GetBoolean()) throw new InvalidOperationException("未登录或 Cookie 已失效");
+        if (sessionCookie.Contains('\r') || sessionCookie.Contains('\n')) throw new ArgumentException("Cookie 必须为单行。");
+        await EnsureDeviceAsync(cancellation, sessionCookie);
+        var data = await GetAsync("https://api.bilibili.com/x/web-interface/nav", cancellation: cancellation, cookieOverride: sessionCookie, checkAccount: true);
+        if (!data.GetProperty("isLogin").GetBoolean()) throw new BiliSessionExpiredException();
         var mid = data.GetProperty("mid").GetInt64();
         if (mid <= 0) throw new InvalidOperationException("未获取到登录账号 UID。");
         return new(mid, data.GetProperty("uname").GetString() ?? "已登录");
@@ -219,7 +224,7 @@ public sealed class BiliApi
 
     public async Task<QrLogin> CreateQrLoginAsync()
     {
-        var data = await GetAsync("https://passport.bilibili.com/x/passport-login/web/qrcode/generate");
+        var data = await GetAsync("https://passport.bilibili.com/x/passport-login/web/qrcode/generate", cookieOverride: "");
         return new(data.GetProperty("url").GetString()!, data.GetProperty("qrcode_key").GetString()!);
     }
 
@@ -584,10 +589,11 @@ public sealed class BiliApi
         return $"{query}&w_rid={signature}";
     }
 
-    private async Task EnsureDeviceAsync(CancellationToken cancellation = default)
+    private async Task EnsureDeviceAsync(CancellationToken cancellation = default, string? cookieOverride = null)
     {
-        if (guestBuvid.Length != 0 || cookie.Split(';').Any(c => c.TrimStart().StartsWith("buvid3=", StringComparison.Ordinal))) return;
-        var fingerprint = await GetAsync("https://api.bilibili.com/x/frontend/finger/spi", cancellation: cancellation);
+        var requestCookie = cookieOverride ?? cookie;
+        if (guestBuvid.Length != 0 || HasDeviceCookie(requestCookie)) return;
+        var fingerprint = await GetAsync("https://api.bilibili.com/x/frontend/finger/spi", cancellation: cancellation, cookieOverride: requestCookie);
         var candidate = fingerprint.GetProperty("b_3").GetString() ?? "";
         if (candidate.Length == 0 || candidate.Any(c => c < 33 || c > 126 || c is ';' or ',')) throw new InvalidOperationException("平台返回的设备标识无效。");
         guestBuvid = candidate;

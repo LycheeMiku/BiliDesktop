@@ -12,7 +12,7 @@ public interface IBackupGateway
     Task<VideoInfo> VideoAsync(string bvid);
     Task<MediaStreams> StreamsAsync(string bvid, VideoPage page);
     Task InDownloadSlotAsync(Func<Task> work, CancellationToken cancellation, Func<bool> canStart);
-    Task InBackupDownloadSlotAsync(Func<Task> work, CancellationToken cancellation, Func<bool> canStart, string title, string directory, long ruleId) => InDownloadSlotAsync(work, cancellation, canStart);
+    Task InBackupDownloadSlotAsync(Func<Task> work, CancellationToken cancellation, Func<bool> canStart, string title, string directory, long ruleId, string bvid, long cid) => InDownloadSlotAsync(work, cancellation, canStart);
     Task DownloadWithinSlotAsync(VideoStream video, AudioStream? audio, string destination, CancellationToken cancellation, Func<bool> canStart);
     Task<bool> IsCompleteVideoAsync(string path, double? duration, CancellationToken cancellation) => MediaDownload.ValidateCompleteVideoAsync(path, duration, cancellation);
     Task<bool> IsCompleteSilentVideoAsync(string path, double? duration, CancellationToken cancellation) => Task.FromResult(false);
@@ -21,7 +21,7 @@ public interface IBackupGateway
 public interface IKeywordGateway : IBackupGateway
 {
     Task<VideoSearchPage> SearchAsync(string keyword, int page);
-    Task InKeywordDownloadSlotAsync(Func<Task> work, CancellationToken cancellation, Func<bool> canStart, string title, string directory) => InDownloadSlotAsync(work, cancellation, canStart);
+    Task InKeywordDownloadSlotAsync(Func<Task> work, CancellationToken cancellation, Func<bool> canStart, string title, string directory, long ruleId, string bvid, long cid) => InDownloadSlotAsync(work, cancellation, canStart);
 }
 
 public sealed class BiliBackupGateway(BiliApi api) : IKeywordGateway
@@ -139,7 +139,7 @@ public sealed class BackupEngine(BackupStore store, IBackupGateway gateway)
                         await gateway.DownloadWithinSlotAsync(selectedVideo, selectedAudio, path, cancellation, () => store.Enabled(rule.Id) && gateway.SessionVersion == session);
                         if (!File.Exists(path)) throw new IOException("下载完成后未找到输出文件。");
                         store.MarkCompleted(rule.Id, video.Bvid, page.Cid, path); store.RecordFavoriteFile(rule.AccountId, rule.FolderId, video.Bvid, page.Cid, path); Interlocked.Increment(ref completed);
-                    }, cancellation, () => store.Enabled(rule.Id) && gateway.SessionVersion == session, $"{video.Title} P{pageNumber}", outputDirectory, rule.Id);
+                    }, cancellation, () => store.Enabled(rule.Id) && gateway.SessionVersion == session, $"{video.Title} P{pageNumber}", outputDirectory, rule.Id, video.Bvid, page.Cid);
                 }
                 catch (OperationCanceledException) { throw; }
                 catch (BackupSessionChangedException) { throw; }

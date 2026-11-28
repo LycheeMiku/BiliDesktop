@@ -1,4 +1,5 @@
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Threading;
 using Microsoft.Win32;
 using BililiveRecorder.Core.Config;
@@ -10,7 +11,7 @@ using System.IO;
 
 namespace BiliDesktop;
 
-public partial class LiveWindow : Window
+public partial class LiveView : UserControl
 {
     private readonly LiveManager manager;
     private readonly Action<string> openDirectory;
@@ -19,18 +20,29 @@ public partial class LiveWindow : Window
     private string? shownRecorderError;
     private bool roomBusy;
     private int roomActionVersion;
-    public LiveWindow(LiveManager manager) : this(manager, null) { }
-    internal LiveWindow(LiveManager manager, Action<string>? openDirectory)
+    public LiveView(LiveManager manager) : this(manager, null) { }
+    internal LiveView(LiveManager manager, Action<string>? openDirectory)
     {
         this.manager = manager; this.openDirectory = openDirectory ?? (path => Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }));
         InitializeComponent(); DirectoryBox.Text = manager.DirectoryPath; Rooms.ItemsSource = roomRows;
-        SelectColumn.Header = Localizer.Translate("选择");
-        LiveStatusColumn.Header = Localizer.Translate("直播状态"); RecordingStatusColumn.Header = Localizer.Translate("录制状态");
-        BandwidthColumn.Header = Localizer.Translate("实时带宽"); RatioColumn.Header = Localizer.Translate("录制速度");
-        OpenDirectoryButton.SetResourceReference(System.Windows.Controls.ContentControl.ContentProperty, Localizer.Key("打开录制目录"));
+        Localizer.TrackStatuses(Status);
+        OpenDirectoryButton.SetResourceReference(ContentControl.ContentProperty, Localizer.Key("打开录制目录"));
+        RecordingSettings.SetResourceReference(HeaderedContentControl.HeaderProperty, Localizer.Key("录制设置"));
         SetupOptions();
-        timer.Tick += (_, _) => RefreshRooms(); timer.Start(); RefreshRooms();
-        Closed += (_, _) => timer.Stop();
+        timer.Tick += (_, _) => RefreshRooms();
+        IsVisibleChanged += (_, _) =>
+        {
+            if (IsVisible)
+            {
+                RefreshLabels(); RefreshRooms(); timer.Start();
+                Localizer.LanguageChanged += RefreshLabels;
+            }
+            else
+            {
+                timer.Stop();
+                Localizer.LanguageChanged -= RefreshLabels;
+            }
+        };
     }
     private void RefreshRooms()
     {
@@ -117,8 +129,16 @@ public partial class LiveWindow : Window
             ? "原始数据模式：直接保存直播流，不进行修复，也不支持分段；适合保留原始数据以便排查问题。"
             : "标准模式：处理并尝试修复直播流，支持分段；适合日常录制。遇到异常时仍可能产生片段。");
     }
-    private void SetupOptions()
+    private void RefreshLabels()
     {
+        var mode = ModeBox.SelectedIndex;
+        var quality = QualityBox.SelectedIndex;
+        var codec = CodecBox.SelectedIndex;
+        var cut = CutBox.SelectedIndex;
+        var priority = PriorityBox.Text;
+        SelectColumn.Header = Localizer.Translate("选择");
+        LiveStatusColumn.Header = Localizer.Translate("直播状态"); RecordingStatusColumn.Header = Localizer.Translate("录制状态");
+        BandwidthColumn.Header = Localizer.Translate("实时带宽"); RatioColumn.Header = Localizer.Translate("录制速度");
         ModeLabel.Text = Localizer.Translate("录制模式"); QualityLabel.Text = Localizer.Translate("画质预设"); CodecLabel.Text = Localizer.Translate("编码预设");
         PriorityLabel.Text = Localizer.Translate("画质优先级"); CutLabel.Text = Localizer.Translate("分段");
         TitleCutBox.Content = Localizer.Translate("标题变化时分段"); DanmakuBox.Content = Localizer.Translate("保存弹幕"); CoverBox.Content = Localizer.Translate("保存直播封面"); SaveOptionsButton.Content = Localizer.Translate("保存录制设置");
@@ -126,6 +146,12 @@ public partial class LiveWindow : Window
         QualityBox.ItemsSource = new[] { new Choice(Localizer.Translate("最高可用"), "30000"), new Choice("Dolby · 30000", "30000"), new Choice("4K · 20000", "20000"), new Choice(Localizer.Translate("原画") + " · 10000", "10000"), new Choice(Localizer.Translate("蓝光") + " · 400", "400"), new Choice(Localizer.Translate("超清") + " · 250", "250"), new Choice(Localizer.Translate("高清") + " · 150", "150") };
         CodecBox.ItemsSource = new[] { new Choice(Localizer.Translate("AVC 优先"), "avc"), new Choice(Localizer.Translate("HEVC 优先"), "hevc"), new Choice(Localizer.Translate("仅 AVC"), "avc-only"), new Choice(Localizer.Translate("仅 HEVC"), "hevc-only") };
         CutBox.ItemsSource = new[] { new Choice(Localizer.Translate("不分段"), "Disabled"), new Choice(Localizer.Translate("按时间（分钟）"), "ByTime"), new Choice(Localizer.Translate("按大小（MB）"), "BySize") };
+        ModeBox.SelectedIndex = mode; QualityBox.SelectedIndex = quality; CodecBox.SelectedIndex = codec; CutBox.SelectedIndex = cut; PriorityBox.Text = priority;
+        foreach (var row in roomRows) row.RefreshLabels();
+    }
+    private void SetupOptions()
+    {
+        RefreshLabels();
         var options = manager.Options; ModeBox.SelectedIndex = options.Mode == RecordMode.RawData ? 1 : 0; CutBox.SelectedIndex = options.Cut switch { CuttingMode.ByTime => 1, CuttingMode.BySize => 2, _ => 0 };
         var normalized = string.Join(",", options.Quality.Split(',').Select(x => x.Trim()));
         var match = (from quality in QualityBox.Items.Cast<Choice>().Select((item, index) => (item, index))
@@ -178,5 +204,6 @@ internal sealed class LiveRoomRow(LiveRoomState state) : INotifyPropertyChanged
     public bool IsChecked { get => isChecked; set { if (isChecked == value) return; isChecked = value; Changed(); } }
     public event PropertyChangedEventHandler? PropertyChanged;
     private void Changed([CallerMemberName] string? name = null) => PropertyChanged?.Invoke(this, new(name));
+    internal void RefreshLabels() => Changed("");
     public void Update(LiveRoomState state) { if (current == state) return; current = state; Changed(""); }
 }

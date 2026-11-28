@@ -4,8 +4,10 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
 using System.Windows.Media;
+using System.Windows.Threading;
 using System.ComponentModel;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 
 namespace BiliDesktop;
@@ -26,6 +28,7 @@ public static class Localizer
 未提供发布说明。|未提供發布說明。|No release notes provided.
 更新检查失败|更新檢查失敗|Update check failed
 更新检查失败，请检查网络连接后重试。|更新檢查失敗，請檢查網路連線後重試。|Update check failed. Check the network connection and try again.
+重试更新检查|重試更新檢查|Retry update check
 关闭|關閉|Close
 设置|設定|Settings
 程序已在运行，但无法唤醒现有窗口。请稍后重试，或从托盘退出后重新启动。|程式已在執行，但無法喚醒現有視窗。請稍後重試，或從系統匣結束後重新啟動。|The application is already running, but its window could not be restored. Try again later or exit it from the system tray.
@@ -253,6 +256,17 @@ UP 主批量下载|UP 主批次下載|Creator batch download
 合并选中片段|合併所選片段|Merge selected segments
 启用|啟用|Enabled
 在此 Windows 账户中加密保存登录信息|在此 Windows 帳戶中加密儲存登入資訊|Encrypt and save login for this Windows account
+添加账户|新增帳戶|Add account
+账户已保存。|帳戶已儲存。|Account saved.
+本机账户|本機帳戶|Saved accounts
+使用此账户|使用此帳戶|Use account
+移除本机账户|移除本機帳戶|Remove saved account
+退出当前会话，保留本机账户。|登出目前工作階段，保留本機帳戶。|Sign out of this session and keep saved accounts.
+当前登录有效。|目前登入有效。|Current sign-in is valid.
+无法保存本机账户。|無法儲存本機帳戶。|Could not save accounts on this device.
+登录信息与所选账户不匹配，请重新登录。|登入資訊與所選帳戶不符，請重新登入。|The login belongs to another account. Sign in again.
+请输入 Cookie。|請輸入 Cookie。|Enter a cookie.
+登录|登入|Sign in
 封面|封面|Cover
 并发任务|並行工作|Concurrent jobs
 输出格式|輸出格式|Output format
@@ -284,6 +298,13 @@ UP 主批量下载|UP 主批次下載|Creator batch download
 搜索|搜尋|Search
 搜索标题、简介或标签中的完整关键词；搜索索引和分页限制可能导致漏检。|搜尋標題、簡介或標籤中的完整關鍵字；搜尋索引和分頁限制可能造成遺漏。|Match the full keyword in titles, descriptions or tags. Indexing and page limits may miss videos.
 搜索视频|搜尋影片|Search videos
+搜索 UP 主|搜尋 UP 主|Find creator
+关键词查找|關鍵字搜尋|Keyword search
+关键词自动下载不可用。|關鍵字自動下載無法使用。|Automatic keyword downloads are unavailable.
+返回视频解析|返回影片解析|Back to video parsing
+返回收藏夹|返回收藏夾|Back to favorites
+正在初始化直播录制…|正在初始化直播錄製…|Initializing live recording…
+录制设置|錄製設定|Recording settings
 收藏夹|收藏夾|Favorites
 收藏夹自动备份|收藏夾自動備份|Favorite backups
 文件 / 详情|檔案 / 詳情|File / details
@@ -515,6 +536,7 @@ WBI 密钥无效|WBI 金鑰無效|Invalid WBI key
     public static string Language { get; private set; } = "zh-CN";
     public static event Action? LanguageChanged;
     private static readonly List<StatusTracker> Trackers = [];
+    private static readonly ConditionalWeakTable<TextBlock, StatusTracker> TrackedBlocks = new();
     private static bool applying;
     public static string Key(string source) => "Loc_" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(source)))[..16];
     public static string Translate(string source) => Values.TryGetValue(source, out var value) ? Language switch { "zh-TW" => value.Traditional, "en" => value.English, _ => source } : source;
@@ -544,6 +566,8 @@ WBI 密钥无效|WBI 金鑰無效|Invalid WBI key
             ("录制启动失败：", "錄製啟動失敗：", "Recording could not start: "),
             ("验证失败：", "驗證失敗：", "Login verification failed: "), ("读取失败：", "讀取失敗：", "Load failed: "),
             ("查询失败：", "查詢失敗：", "Lookup failed: "), ("搜索失败：", "搜尋失敗：", "Search failed: "),
+            ("详情读取失败：", "詳情讀取失敗：", "Could not load details: "),
+            ("所选流大小: ", "所選串流大小: ", "Selected stream size: "),
             ("添加失败：", "新增失敗：", "Add failed: "), ("操作失败：", "操作失敗：", "Action failed: "),
             ("检查失败：", "檢查失敗：", "Check failed: "), ("获取画质失败：", "取得畫質失敗：", "Stream lookup failed: "),
             ("读取合集失败：", "讀取合集失敗：", "Collection lookup failed: "), ("直播录制不可用：", "直播錄製無法使用：", "Live recording unavailable: "),
@@ -594,44 +618,85 @@ WBI 密钥无效|WBI 金鑰無效|Invalid WBI key
         return source;
     }
 
-    public static void AttachStatuses(Window window)
+    internal static void RegisterStatusTracking()
     {
         var names = new HashSet<string>(["Status", "LoginStatus", "Summary", "State", "PageLabel"], StringComparer.Ordinal);
-        var created = new List<StatusTracker>();
         void Walk(DependencyObject item)
         {
             if (item is TextBlock block && names.Contains(block.Name) && !BindingOperations.IsDataBound(block, TextBlock.TextProperty))
-            {
-                var tracker = new StatusTracker(block); Trackers.Add(tracker); created.Add(tracker);
-            }
-            for (var i = 0; i < VisualTreeHelper.GetChildrenCount(item); i++) Walk(VisualTreeHelper.GetChild(item, i));
+                TrackStatuses(block);
+            for (var index = 0; index < VisualTreeHelper.GetChildrenCount(item); index++)
+                Walk(VisualTreeHelper.GetChild(item, index));
         }
-        Walk(window);
-        window.Closed += (_, _) => { foreach (var tracker in created) { tracker.Dispose(); Trackers.Remove(tracker); } };
+        EventManager.RegisterClassHandler(typeof(Window), FrameworkElement.LoadedEvent, new RoutedEventHandler((sender, args) =>
+        {
+            if (sender is Window window && ReferenceEquals(window, args.OriginalSource)) Walk(window);
+        }));
     }
-    private sealed class StatusTracker : IDisposable
+    internal static void TrackStatuses(params TextBlock[] blocks)
+    {
+        foreach (var block in blocks)
+            TrackedBlocks.GetValue(block, static target =>
+            {
+                var tracker = new StatusTracker(target);
+                target.Loaded += (_, _) => tracker.Resume();
+                target.Unloaded += (_, _) => tracker.Pause();
+                if (target.IsLoaded) tracker.Resume();
+                return tracker;
+            });
+    }
+    private sealed class StatusTracker
     {
         private readonly TextBlock target;
         private readonly DependencyPropertyDescriptor descriptor;
         private string source;
+        private string lastText;
         private bool updating;
+        private bool active;
+        private bool refreshQueued;
         public StatusTracker(TextBlock target)
         {
             this.target = target;
-            source = Values.FirstOrDefault(v => v.Value.English == target.Text || v.Value.Traditional == target.Text).Key ?? target.Text;
+            lastText = target.Text;
+            source = Values.FirstOrDefault(v => v.Value.English == lastText || v.Value.Traditional == lastText).Key ?? lastText;
             descriptor = DependencyPropertyDescriptor.FromProperty(TextBlock.TextProperty, typeof(TextBlock));
-            descriptor.AddValueChanged(target, Changed); Refresh();
         }
-        private void Changed(object? sender, EventArgs e) { if (updating || applying) return; source = target.Text; Refresh(); }
+        public void Resume()
+        {
+            if (active) return;
+            active = true;
+            if (target.Text != lastText) source = target.Text;
+            Trackers.Add(this);
+            descriptor.AddValueChanged(target, Changed);
+            Refresh();
+        }
+        public void Pause()
+        {
+            if (!active) return;
+            active = false;
+            descriptor.RemoveValueChanged(target, Changed);
+            Trackers.Remove(this);
+        }
+        private void Changed(object? sender, EventArgs e)
+        {
+            if (updating || applying) return;
+            source = target.Text;
+            if (refreshQueued) return;
+            refreshQueued = true;
+            _ = target.Dispatcher.BeginInvoke(DispatcherPriority.DataBind, new Action(() =>
+            {
+                refreshQueued = false;
+                if (active) Refresh();
+            }));
+        }
         public void Refresh()
         {
-            var text = Dynamic(source);
+            var text = lastText = Dynamic(source);
             if (target.Text == text) return;
             updating = true;
             try { target.SetCurrentValue(TextBlock.TextProperty, text); }
             finally { updating = false; }
         }
-        public void Dispose() => descriptor.RemoveValueChanged(target, Changed);
     }
 }
 
