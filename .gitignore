@@ -17,3 +17,7 @@
 **/live-events.jsonl
 .env
 .env.*
+
+# Native CMake build directories
+build/
+build-release/
