@@ -1,6 +1,7 @@
 #include "core/media_download.hpp"
 #include "core/http_client.hpp"
 #include "core/media_tools.hpp"
+#include "core/ranged_download.hpp"
 #include "core/utf8.hpp"
 
 #include <windows.h>
@@ -308,9 +309,17 @@ void MediaDownload::DownloadWithinSlot(
         }
 
         auto options = CurrentOptions();
-        auto aria = AriaSession::Start(options.cacheMiB, cancel);
+        std::unique_ptr<AriaSession> aria;
 
-        auto downloadFile = [&](const std::vector<std::string>& urls, const std::string& fileName, const std::string& stageLabel) {
+        auto downloadFile = [&](const std::vector<std::string>& urls, const std::string& fileName, const std::string& stageLabel, bool allowRanged = true) {
+            auto targetPath = work / PathFromUtf8(fileName);
+            if (allowRanged) {
+                auto result = RangedDownloader::Download(urls, targetPath, progress, stageLabel, userAgent, options.connections, control);
+                if (result == RangedDownloadResult::Completed) return;
+                std::error_code ec;
+                std::filesystem::remove(targetPath, ec);
+            }
+            if (!aria) aria = AriaSession::Start(options.cacheMiB, cancel);
             try {
                 aria->Download(urls, work, fileName, progress, stageLabel, userAgent, options.connections, control);
             } catch (const std::exception& ex) {
@@ -319,7 +328,7 @@ void MediaDownload::DownloadWithinSlot(
                     AriaSession::ForceIpv4ForSession();
                     aria = AriaSession::Start(options.cacheMiB, cancel, true);
                     std::error_code ec;
-                    std::filesystem::remove(work / PathFromUtf8(fileName), ec);
+                    std::filesystem::remove(targetPath, ec);
                     std::filesystem::remove(work / PathFromUtf8(fileName + ".aria2"), ec);
                     aria->Download(urls, work, fileName, progress, stageLabel, userAgent, options.connections, control);
                 } else {
@@ -329,7 +338,7 @@ void MediaDownload::DownloadWithinSlot(
         };
 
         if (coverUrl) {
-            downloadFile({*coverUrl}, "cover", "封面");
+            downloadFile({*coverUrl}, "cover", "封面", false);
             if (control) control->WaitIfPaused();
             auto coverPath = work / L"cover";
             if (std::filesystem::file_size(coverPath) == 0) throw std::runtime_error("封面文件为空。");
@@ -346,18 +355,18 @@ void MediaDownload::DownloadWithinSlot(
             for (size_t i = 0; i < legacySegments.size(); ++i) {
                 char nm[64]{};
                 std::snprintf(nm, sizeof(nm), "legacy-%05zu.media", i);
-                downloadFile(legacySegments[i].AllUrls(), nm, "视频");
+                downloadFile(legacySegments[i].AllUrls(), nm, "视频", true);
                 legacyPieces.push_back(work / PathFromUtf8(nm));
             }
             legacyInput = work / L"legacy.mkv";
         } else {
-            if (videoUrls) downloadFile(*videoUrls, "video.m4s", "视频");
-            if (audioUrls) downloadFile(*audioUrls, "audio.m4s", "音频");
+            if (videoUrls) downloadFile(*videoUrls, "video.m4s", "视频", true);
+            if (audioUrls) downloadFile(*audioUrls, "audio.m4s", "音频", true);
         }
 
         std::optional<std::filesystem::path> coverFile;
         if (audioMetadata && audioMetadata->coverUrl) {
-            downloadFile({*audioMetadata->coverUrl}, "metadata-cover", "封面");
+            downloadFile({*audioMetadata->coverUrl}, "metadata-cover", "封面", false);
             auto cp = work / L"metadata-cover";
             if (std::filesystem::file_size(cp) == 0) throw std::runtime_error("封面文件为空。");
             coverFile = cp;

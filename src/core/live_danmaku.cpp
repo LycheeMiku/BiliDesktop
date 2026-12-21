@@ -189,7 +189,7 @@ void LiveDanmakuClient::RunLoop() {
             }
         } catch (...) {}
 
-        HINTERNET hSession = WinHttpOpen(L"BiliDesktop/1.0.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        HINTERNET hSession = WinHttpOpen(L"BiliDesktop/1.0.2", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
         if (!hSession) { std::this_thread::sleep_for(std::chrono::seconds(5)); continue; }
         WinHttpSetTimeouts(hSession, 10000, 10000, 10000, 15000);
 

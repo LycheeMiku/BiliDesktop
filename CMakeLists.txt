@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(BiliDesktop VERSION 1.0.1 LANGUAGES C CXX)
+project(BiliDesktop VERSION 1.0.2 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -39,6 +39,7 @@ add_library(bili_core STATIC
     src/core/audio_metadata.cpp
     src/core/media_tools.cpp
     src/core/aria2_session.cpp
+    src/core/ranged_download.cpp
     src/core/media_download.cpp
     src/core/download_queue.cpp
     src/core/batch_engine.cpp

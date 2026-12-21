@@ -125,7 +125,8 @@ private:
         const std::string& label,
         const std::string& userAgent,
         int connections,
-        TransferControl* control);
+        TransferControl* control,
+        bool sendRangeZeroHeader = false);
 
     HANDLE process_ = nullptr;
     HANDLE job_ = nullptr;

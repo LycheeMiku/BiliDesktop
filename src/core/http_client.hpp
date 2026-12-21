@@ -23,6 +23,7 @@ struct HttpRequest {
     bool followRedirects = false;
     bool autoDecompress = true;
     bool bypassProxy = false;
+    bool useSharedSession = true;
     int connectTimeoutMs = 15000;
     int receiveTimeoutMs = 20000;
     size_t maxBodyBytes = 16 * 1024 * 1024;
@@ -60,7 +61,8 @@ public:
         const std::function<bool(const uint8_t* data, size_t len, std::optional<int64_t> contentLength)>& onChunk,
         const std::atomic<bool>* cancel = nullptr,
         std::optional<int64_t>* outContentLength = nullptr,
-        std::string* outLocation = nullptr);
+        std::string* outLocation = nullptr,
+        std::string* outContentRange = nullptr);
 
     // Parse Set-Cookie headers for Bilibili QR login -> cookie header & SESSDATA expiry unix seconds
     static std::pair<std::string, std::optional<int64_t>> ParseBiliSetCookies(const std::vector<std::string>& setCookieHeaders);

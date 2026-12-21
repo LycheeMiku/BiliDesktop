@@ -58,9 +58,7 @@ int UrlPriorityTier(const std::string& url) {
                   host.find(".pcdn.") != std::string::npos ||
                   !parsed->isDefaultPort;
     if (isPcdn) return 2;
-    if (host.find("upos-") != std::string::npos ||
-        EndsWith(host, ".bilivideo.com") ||
-        EndsWith(host, ".akamaized.net")) {
+    if (EndsWith(host, ".bilivideo.com")) {
         return 0;
     }
     return 1;
@@ -282,18 +280,26 @@ void AriaSession::DownloadAttempt(
     const std::string& label,
     const std::string& userAgent,
     int connections,
-    TransferControl* control) {
+    TransferControl* control,
+    bool sendRangeZeroHeader) {
     if (control) control->WaitIfPaused();
     const std::atomic<bool>* cancel = control ? &control->CancelFlag() : nullptr;
+
+    int effectiveConns = sendRangeZeroHeader ? 1 : connections;
+    nlohmann::json headers = nlohmann::json::array({"Origin: https://www.bilibili.com"});
+    if (sendRangeZeroHeader) {
+        headers.push_back("Range: bytes=0-");
+    }
 
     nlohmann::json opts = {
         {"dir", PathToUtf8(directory)},
         {"out", name},
-        {"split", std::to_string(connections)},
-        {"max-connection-per-server", std::to_string(std::min(connections, 16))},
+        {"split", std::to_string(effectiveConns)},
+        {"max-connection-per-server", std::to_string(std::min(effectiveConns, 16))},
         {"min-split-size", "1M"},
         {"referer", "https://www.bilibili.com/"},
         {"user-agent", userAgent},
+        {"header", headers},
         {"max-tries", "5"},
         {"retry-wait", "2"},
         {"connect-timeout", "15"},
@@ -432,12 +438,23 @@ void AriaSession::Download(
             }
         }
         try {
-            DownloadAttempt(plans[i].uris, directory, name, progress, label, userAgent, plans[i].conns, control);
+            DownloadAttempt(plans[i].uris, directory, name, progress, label, userAgent, plans[i].conns, control, false);
             return;
         } catch (const std::exception& ex) {
             if (cancel && cancel->load()) throw;
             lastError = ex.what();
             if (ProcessExited(process_)) throw;
+            if (lastError.find("status=567") != std::string::npos) {
+                CleanupPartialFiles(directory, name);
+                try {
+                    DownloadAttempt(plans[i].uris, directory, name, progress, label, userAgent, 1, control, true);
+                    return;
+                } catch (const std::exception& ex2) {
+                    if (cancel && cancel->load()) throw;
+                    lastError = ex2.what();
+                    if (ProcessExited(process_)) throw;
+                }
+            }
         }
     }
     throw std::runtime_error(lastError);

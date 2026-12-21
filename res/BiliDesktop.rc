@@ -4,8 +4,8 @@
 1 RT_MANIFEST "BiliDesktop.manifest"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,0,1,0
- PRODUCTVERSION 1,0,1,0
+ FILEVERSION 1,0,2,0
+ PRODUCTVERSION 1,0,2,0
  FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
  FILEFLAGS 0x1L
@@ -22,12 +22,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "LycheeMiku"
             VALUE "FileDescription", "BiliDesktop"
-            VALUE "FileVersion", "1.0.1.0"
+            VALUE "FileVersion", "1.0.2.0"
             VALUE "InternalName", "BiliDesktop"
             VALUE "LegalCopyright", "BiliDesktop"
             VALUE "OriginalFilename", "BiliDesktop.exe"
             VALUE "ProductName", "BiliDesktop"
-            VALUE "ProductVersion", "1.0.1"
+            VALUE "ProductVersion", "1.0.2"
         END
     END
     BLOCK "VarFileInfo"

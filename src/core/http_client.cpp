@@ -50,7 +50,7 @@ HINTERNET AcquireSharedSession(const std::wstring& ua, bool noProxy) {
         h = WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     }
     if (!h) return nullptr;
-    DWORD maxConns = 16;
+    DWORD maxConns = 64;
     WinHttpSetOption(h, WINHTTP_OPTION_MAX_CONNS_PER_SERVER, &maxConns, sizeof(maxConns));
     if (pool.handles.size() < 16) {
         pool.handles.emplace(std::move(key), h);
@@ -153,7 +153,7 @@ HttpResponse HttpClient::Send(const HttpRequest& req, const std::atomic<bool>* c
     }
     if (cancel && cancel->load()) throw std::runtime_error("已取消");
 
-    std::wstring ua = ToWide(req.userAgent.empty() ? "BiliDesktop/1.0.1" : req.userAgent);
+    std::wstring ua = ToWide(req.userAgent.empty() ? "BiliDesktop/1.0.2" : req.userAgent);
     bool noProxy = req.bypassProxy || IsLoopbackHost(parsed->host);
     HINTERNET hSession = AcquireSharedSession(ua, noProxy);
     if (!hSession) throw std::runtime_error("WinHttpOpen failed");
@@ -257,17 +257,29 @@ int HttpClient::StreamGet(
     const std::function<bool(const uint8_t*, size_t, std::optional<int64_t>)>& onChunk,
     const std::atomic<bool>* cancel,
     std::optional<int64_t>* outContentLength,
-    std::string* outLocation) {
+    std::string* outLocation,
+    std::string* outContentRange) {
     auto parsed = ParseUrl(req.url);
     if (!parsed || (parsed->scheme != "http" && parsed->scheme != "https")) {
         throw std::runtime_error("URL 无效。");
     }
-    std::wstring ua = ToWide(req.userAgent.empty() ? "BiliDesktop/1.0.1" : req.userAgent);
+    if (cancel && cancel->load()) throw std::runtime_error("已取消");
+
+    std::wstring ua = ToWide(req.userAgent.empty() ? "BiliDesktop/1.0.2" : req.userAgent);
     bool noProxy = req.bypassProxy || IsLoopbackHost(parsed->host);
-    DWORD accessType = noProxy ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
-    WinHttpHandle hSession(WinHttpOpen(ua.c_str(), accessType, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+    WinHttpHandle ownedSession;
+    HINTERNET hSession = nullptr;
+    if (req.useSharedSession) {
+        hSession = AcquireSharedSession(ua, noProxy);
+    } else {
+        DWORD accessType = noProxy ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
+        ownedSession.h = WinHttpOpen(ua.c_str(), accessType, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (!ownedSession.h && !noProxy) {
+            ownedSession.h = WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        }
+        hSession = ownedSession.h;
+    }
     if (!hSession) throw std::runtime_error("WinHttpOpen failed");
-    WinHttpSetTimeouts(hSession, req.connectTimeoutMs, req.connectTimeoutMs, req.receiveTimeoutMs, req.receiveTimeoutMs);
 
     WinHttpHandle hConnect(WinHttpConnect(hSession, ToWide(parsed->host).c_str(), static_cast<INTERNET_PORT>(parsed->port), 0));
     if (!hConnect) throw std::runtime_error("WinHttpConnect failed");
@@ -277,6 +289,8 @@ int HttpClient::StreamGet(
     WinHttpHandle hRequest(WinHttpOpenRequest(hConnect, L"GET", pathAndQuery.c_str(),
                                               nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags));
     if (!hRequest) throw std::runtime_error("WinHttpOpenRequest failed");
+
+    WinHttpSetTimeouts(hRequest, req.connectTimeoutMs, req.connectTimeoutMs, req.receiveTimeoutMs, req.receiveTimeoutMs);
 
     DWORD disableFeatures = WINHTTP_DISABLE_COOKIES;
     if (!req.followRedirects) disableFeatures |= WINHTTP_DISABLE_REDIRECTS;
@@ -295,6 +309,7 @@ int HttpClient::StreamGet(
                                  WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
     }
 
+    if (cancel && cancel->load()) throw std::runtime_error("已取消");
     if (!WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
         !WinHttpReceiveResponse(hRequest, nullptr)) {
         DWORD err = GetLastError();
@@ -306,6 +321,7 @@ int HttpClient::StreamGet(
     WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                         WINHTTP_HEADER_NAME_BY_INDEX, &status, &cbStatus, WINHTTP_NO_HEADER_INDEX);
     if (outLocation) *outLocation = QueryHeaderString(hRequest, WINHTTP_QUERY_LOCATION);
+    if (outContentRange) *outContentRange = QueryHeaderString(hRequest, WINHTTP_QUERY_CONTENT_RANGE);
 
     std::optional<int64_t> contentLen;
     auto clStr = QueryHeaderString(hRequest, WINHTTP_QUERY_CONTENT_LENGTH);

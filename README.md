@@ -2,7 +2,7 @@
 
 BiliDesktop 是一款面向 Windows 的哔哩哔哩视频下载与直播录制桌面工具。它使用原生 **Win32 + Windows Common Controls v6 (`comctl32.dll` 6.0)** 界面（C++20 原生构建，无 .NET / WPF / WinForms 依赖），支持下载队列、收藏夹备份、关键词自动下载和直播录制。
 
-当前版本为 `v1.0.1`。
+当前版本为 `v1.0.2`。
 
 ## 功能
 

@@ -11,20 +11,26 @@
 #include "core/live_merge.hpp"
 #include "core/localizer.hpp"
 #include "core/media_download.hpp"
+#include "core/ranged_download.hpp"
 #include "core/single_instance.hpp"
 #include "core/startup_registration.hpp"
 #include "core/update_checker.hpp"
 #include "core/utf8.hpp"
 #include "ui/dpi_theme.hpp"
 
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <commctrl.h>
 #include <shlwapi.h>
 #include <atomic>
 #include <cassert>
+#include <cstdio>
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -143,18 +149,20 @@ void TestBackupStoreSqlite(const std::filesystem::path& tmpDir) {
 }
 
 void TestDownloadQueueAndCdnOrdering(const std::filesystem::path& tmpDir) {
-    // 1. Verify official CDN URLs are prioritized over PCDN mirrors
+    // 1. Verify official CDN URLs are prioritized over Akamai and PCDN mirrors
     std::vector<std::string> rawUrls = {
         "https://xy123x45x67x89xy.mcdn.bilivideo.cn:4483/v1/resource/test.m4s",
+        "https://upos-hz-mirrorakam.akamaized.net/upgcxcode/test.m4s",
         "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/test.m4s",
         "https://foo.szbdyd.com/test.m4s",
         "https://upos-sz-mirrorali.bilivideo.com/upgcxcode/test.m4s",
     };
     auto ordered = bili::AriaSession::OrderMediaUrls(rawUrls);
-    Expect(ordered.size() == 4, "OrderMediaUrls preserves all unique URLs");
-    Expect(ordered[0].find("upos-sz-mirrorcos.bilivideo.com") != std::string::npos, "OrderMediaUrls puts primary official UPOS first");
-    Expect(ordered[1].find("upos-sz-mirrorali.bilivideo.com") != std::string::npos, "OrderMediaUrls puts backup official UPOS second");
-    Expect(bili::AriaSession::IsPcdnUrl(ordered[2]) && bili::AriaSession::IsPcdnUrl(ordered[3]), "OrderMediaUrls moves PCDN mirrors to the end");
+    Expect(ordered.size() == 5, "OrderMediaUrls preserves all unique URLs");
+    Expect(ordered[0].find("upos-sz-mirrorcos.bilivideo.com") != std::string::npos, "OrderMediaUrls puts primary bilivideo.com first");
+    Expect(ordered[1].find("upos-sz-mirrorali.bilivideo.com") != std::string::npos, "OrderMediaUrls puts backup bilivideo.com second");
+    Expect(ordered[2].find("upos-hz-mirrorakam.akamaized.net") != std::string::npos, "OrderMediaUrls puts akamaized.net after bilivideo.com");
+    Expect(bili::AriaSession::IsPcdnUrl(ordered[3]) && bili::AriaSession::IsPcdnUrl(ordered[4]), "OrderMediaUrls moves PCDN mirrors to the end");
 
     // 2. Verify MediaDownload::IsRetryableTransferError & IPv6 unreachable detection
     Expect(bili::MediaDownload::IsRetryableTransferError("The response status is not successful. status=403"), "HTTP 403 is retryable");
@@ -165,7 +173,7 @@ void TestDownloadQueueAndCdnOrdering(const std::filesystem::path& tmpDir) {
     Expect(bili::AriaSession::IsIpv6UnreachableError("Network is unreachable"), "Detects POSIX network unreachable");
     Expect(!bili::AriaSession::IsIpv6UnreachableError("The response status is not successful. status=403"), "403 is not IPv6 unreachable");
     (void)bili::AriaSession::HasGlobalIpv6Route();
-    Expect(std::string(bili::kAppVersion) == "v1.0.1", "Application version is v1.0.1");
+    Expect(std::string(bili::kAppVersion) == "v1.0.2", "Application version is v1.0.2");
 
     // 3. Stress-test DownloadQueue with 120 queued items under maxConcurrentTasks = 4
     auto prevOpts = bili::MediaDownload::CurrentOptions();
@@ -337,6 +345,151 @@ void TestLiveFlvAndGrouping(const std::filesystem::path& tmpDir) {
     Expect(files.size() == 2 && files[0] == "a.flv" && files[1] == "b.flv", "LiveSessionGrouping clusters adjacent sessions");
 }
 
+void TestRangedDownloaderAgainst567And403(const std::filesystem::path& tmpDir) {
+    WSADATA wsa{};
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+
+    constexpr size_t kPayloadSize = 5 * 1024 * 1024; // 5 MiB (> 2 chunks of 2 MiB)
+    std::vector<uint8_t> payload(kPayloadSize);
+    for (size_t i = 0; i < kPayloadSize; ++i) {
+        payload[i] = static_cast<uint8_t>((i * 131 + 17) & 0xFF);
+    }
+    std::string expectedHash = bili::Sha256HexLower(payload.data(), payload.size());
+
+    SOCKET listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    Expect(listenSock != INVALID_SOCKET, "Mock server socket created");
+    if (listenSock == INVALID_SOCKET) return;
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (bind(listenSock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || listen(listenSock, 32) != 0) {
+        closesocket(listenSock);
+        Expect(false, "Mock server bind/listen failed");
+        return;
+    }
+    int addrLen = sizeof(addr);
+    getsockname(listenSock, reinterpret_cast<sockaddr*>(&addr), &addrLen);
+    int port = ntohs(addr.sin_port);
+
+    std::atomic<bool> stopServer{false};
+    std::atomic<int> strict206Hits{0};
+    std::atomic<int> fail567Hits{0};
+    std::atomic<int> rejectedNonRange{0};
+    std::atomic<int> rejectedOpenRange{0};
+    std::mutex handlerMu;
+    std::vector<std::thread> handlers;
+
+    auto sendAll = [](SOCKET s, const char* data, size_t len) {
+        size_t sent = 0;
+        while (sent < len) {
+            int chunk = static_cast<int>(std::min<size_t>(len - sent, 65536));
+            int n = send(s, data + sent, chunk, 0);
+            if (n <= 0) break;
+            sent += static_cast<size_t>(n);
+        }
+    };
+
+    std::thread serverThread([&] {
+        while (!stopServer.load()) {
+            SOCKET client = accept(listenSock, nullptr, nullptr);
+            if (client == INVALID_SOCKET) break;
+            std::lock_guard lock(handlerMu);
+            handlers.emplace_back([&, client] {
+                std::string reqBuf;
+                char tmp[2048];
+                while (reqBuf.find("\r\n\r\n") == std::string::npos && reqBuf.size() < 16384) {
+                    int n = recv(client, tmp, sizeof(tmp), 0);
+                    if (n <= 0) break;
+                    reqBuf.append(tmp, static_cast<size_t>(n));
+                }
+                auto lineEnd = reqBuf.find("\r\n");
+                std::string requestLine = lineEnd != std::string::npos ? reqBuf.substr(0, lineEnd) : reqBuf;
+                std::string reqLow = bili::ToLowerAscii(reqBuf);
+
+                auto replySimple = [&](const char* statusLine) {
+                    std::string r = std::string("HTTP/1.1 ") + statusLine + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    sendAll(client, r.data(), r.size());
+                };
+
+                if (requestLine.find(" /fail567 ") != std::string::npos) {
+                    ++fail567Hits;
+                    replySimple("567 Blocked");
+                } else if (requestLine.find(" /norange ") != std::string::npos) {
+                    std::string hdr = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntest";
+                    sendAll(client, hdr.data(), hdr.size());
+                } else if (requestLine.find(" /strict206 ") != std::string::npos) {
+                    size_t rPos = reqLow.find("\r\nrange:");
+                    if (rPos == std::string::npos) {
+                        ++rejectedNonRange;
+                        replySimple("567 Blocked");
+                    } else {
+                        size_t valStart = rPos + 8;
+                        size_t valEnd = reqLow.find("\r\n", valStart);
+                        std::string val = bili::Trim(reqLow.substr(valStart, valEnd == std::string::npos ? std::string::npos : valEnd - valStart));
+                        long long s = -1, e = -1;
+                        if (bili::StartsWith(val, "bytes=") && std::sscanf(val.c_str() + 6, "%lld-%lld", &s, &e) == 2 && s >= 0 && e >= s) {
+                            size_t start = static_cast<size_t>(s);
+                            size_t end = std::min<size_t>(static_cast<size_t>(e), kPayloadSize - 1);
+                            size_t bodyLen = end - start + 1;
+                            ++strict206Hits;
+                            std::string hdr = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes " +
+                                std::to_string(start) + "-" + std::to_string(end) + "/" + std::to_string(kPayloadSize) +
+                                "\r\nContent-Length: " + std::to_string(bodyLen) +
+                                "\r\nConnection: close\r\n\r\n";
+                            sendAll(client, hdr.data(), hdr.size());
+                            sendAll(client, reinterpret_cast<const char*>(payload.data() + start), bodyLen);
+                        } else {
+                            // Open-ended "bytes=0-" -> rejected with 403 like Akamai!
+                            ++rejectedOpenRange;
+                            replySimple("403 Forbidden");
+                        }
+                    }
+                } else {
+                    replySimple("404 Not Found");
+                }
+                closesocket(client);
+            });
+        }
+    });
+
+    std::string base = "http://127.0.0.1:" + std::to_string(port);
+    auto outPath = tmpDir / L"ranged_strict206.bin";
+    bili::TransferControl ctrl;
+    auto res = bili::RangedDownloader::Download(
+        {base + "/fail567", base + "/strict206"},
+        outPath,
+        nullptr,
+        "视频",
+        "TestAgent/1.0",
+        4,
+        &ctrl);
+
+    Expect(res == bili::RangedDownloadResult::Completed, "RangedDownloader completes via closed-range failover");
+    Expect(fail567Hits.load() >= 1, "RangedDownloader hit /fail567 and failed over");
+    Expect(strict206Hits.load() >= 4, "RangedDownloader fetched probe + multiple closed-range chunks");
+    Expect(rejectedNonRange.load() == 0 && rejectedOpenRange.load() == 0, "RangedDownloader sent only closed Range requests");
+    Expect(std::filesystem::exists(outPath) && std::filesystem::file_size(outPath) == kPayloadSize, "RangedDownloader output size matches 5 MiB");
+    Expect(bili::Sha256FileHexLower(outPath) == expectedHash, "RangedDownloader SHA-256 matches original 5 MiB payload");
+
+    auto noRangeOut = tmpDir / L"ranged_fallback.bin";
+    auto fbRes = bili::RangedDownloader::Download({base + "/norange"}, noRangeOut, nullptr, "视频", "TestAgent/1.0", 4, nullptr);
+    Expect(fbRes == bili::RangedDownloadResult::FallbackRequired, "RangedDownloader returns FallbackRequired on HTTP 200");
+
+    stopServer.store(true);
+    closesocket(listenSock);
+    if (serverThread.joinable()) serverThread.join();
+    std::vector<std::thread> toJoin;
+    {
+        std::lock_guard lock(handlerMu);
+        toJoin = std::move(handlers);
+    }
+    for (auto& t : toJoin) {
+        if (t.joinable()) t.join();
+    }
+}
+
 void TestQrBitmap() {
     HBITMAP bmp = bili::ui::CreateQrBitmap("https://passport.bilibili.com/h5-app/passport/login/scan?navhide=1", 220);
     Expect(bmp != nullptr, "CreateQrBitmap generates valid HBITMAP");
@@ -355,6 +508,7 @@ int main() {
         TestSettingsAndCredentials(tmpDir);
         TestBackupStoreSqlite(tmpDir);
         TestDownloadQueueAndCdnOrdering(tmpDir);
+        TestRangedDownloaderAgainst567And403(tmpDir);
         TestStartupAndSingleInstance();
         TestLocalizerAndUpdateChecker();
         TestLiveFlvAndGrouping(tmpDir);
