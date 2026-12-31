@@ -153,7 +153,7 @@ HttpResponse HttpClient::Send(const HttpRequest& req, const std::atomic<bool>* c
     }
     if (cancel && cancel->load()) throw std::runtime_error("已取消");
 
-    std::wstring ua = ToWide(req.userAgent.empty() ? "BiliDesktop/1.0.2" : req.userAgent);
+    std::wstring ua = ToWide(req.userAgent.empty() ? "BiliDesktop/1.0.3" : req.userAgent);
     bool noProxy = req.bypassProxy || IsLoopbackHost(parsed->host);
     HINTERNET hSession = AcquireSharedSession(ua, noProxy);
     if (!hSession) throw std::runtime_error("WinHttpOpen failed");
@@ -265,7 +265,7 @@ int HttpClient::StreamGet(
     }
     if (cancel && cancel->load()) throw std::runtime_error("已取消");
 
-    std::wstring ua = ToWide(req.userAgent.empty() ? "BiliDesktop/1.0.2" : req.userAgent);
+    std::wstring ua = ToWide(req.userAgent.empty() ? "BiliDesktop/1.0.3" : req.userAgent);
     bool noProxy = req.bypassProxy || IsLoopbackHost(parsed->host);
     WinHttpHandle ownedSession;
     HINTERNET hSession = nullptr;

@@ -109,6 +109,7 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             ctx_.refreshAfterSettingsChange = [this] {
                 if (ctx_.settings.userAgent != lastUserAgent_) {
                     lastUserAgent_ = ctx_.settings.userAgent;
+                    if (ctx_.liveEngine) ctx_.liveEngine->UpdateUserAgent(ctx_.settings.userAgent);
                     if (parseTab_) parseTab_->ReparseCurrent();
                 }
             };
@@ -149,6 +150,7 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
             try {
                 ctx_.liveEngine = std::make_unique<LiveEngine>(ctx_.api.RecorderCookie());
+                ctx_.liveEngine->UpdateUserAgent(ctx_.settings.userAgent);
             } catch (const std::exception& ex) {
                 ctx_.liveUnavailableReason = ex.what();
             }
@@ -595,6 +597,7 @@ void MainWindow::VerifyCurrentLogin(bool silentIfEmpty) {
                     if (a.mid == info.mid) { a.name = info.name; found = true; break; }
                 }
                 savedAccounts_.activeMid = info.mid;
+                if (ctx_.liveEngine) ctx_.liveEngine->UpdateCookie(ctx_.api.RecorderCookie());
                 if (found) {
                     try { CredentialStore::SaveAccounts(savedAccounts_); } catch (...) {}
                 }

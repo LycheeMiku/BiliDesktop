@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -64,7 +65,7 @@ private:
     std::vector<uint8_t> scriptTag_;
     std::vector<uint8_t> videoSeqHeader_;
     std::vector<uint8_t> audioSeqHeader_;
-    bool splitRequested_ = false;
+    std::atomic<bool> splitRequested_{false};
 };
 
 } // namespace bili

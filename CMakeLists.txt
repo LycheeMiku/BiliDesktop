@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(BiliDesktop VERSION 1.0.2 LANGUAGES C CXX)
+project(BiliDesktop VERSION 1.0.3 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -46,6 +46,7 @@ add_library(bili_core STATIC
     src/core/backup_engine.cpp
     src/core/keyword_engine.cpp
     src/core/live_flv.cpp
+    src/core/live_hls.cpp
     src/core/live_danmaku.cpp
     src/core/live_merge.cpp
     src/core/live_engine.cpp

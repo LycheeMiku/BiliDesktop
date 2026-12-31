@@ -39,11 +39,10 @@ enum {
     IDC_COVER,
 };
 
-constexpr int kQualityValues[] = {30000, 30000, 20000, 10000, 400, 250, 150};
+constexpr int kQualityValues[] = {30000, 30000, 25000, 20000, 15000, 10000, 400, 250, 150};
 constexpr const char* kCodecValues[] = {"avc", "hevc", "avc-only", "hevc-only"};
 
-std::string BuildPriorityString(int maxQuality, const std::string& codec) {
-    static const int levels[] = {30000, 20000, 10000, 400, 250, 150};
+std::string BuildPriorityStringFromLevels(const int* levels, size_t count, int maxQuality, const std::string& codec) {
     std::vector<std::string> fmts;
     if (codec == "hevc") fmts = {"hevc", "avc"};
     else if (codec == "avc-only") fmts = {"avc"};
@@ -51,7 +50,8 @@ std::string BuildPriorityString(int maxQuality, const std::string& codec) {
     else fmts = {"avc", "hevc"};
 
     std::string out;
-    for (int lvl : levels) {
+    for (size_t i = 0; i < count; ++i) {
+        int lvl = levels[i];
         if (lvl > maxQuality) continue;
         for (const auto& f : fmts) {
             if (!out.empty()) out.push_back(',');
@@ -59,6 +59,16 @@ std::string BuildPriorityString(int maxQuality, const std::string& codec) {
         }
     }
     return out;
+}
+
+std::string BuildPriorityString(int maxQuality, const std::string& codec) {
+    static constexpr int kLevels[] = {30000, 25000, 20000, 15000, 10000, 400, 250, 150};
+    return BuildPriorityStringFromLevels(kLevels, std::size(kLevels), maxQuality, codec);
+}
+
+std::string BuildLegacyPriorityString(int maxQuality, const std::string& codec) {
+    static constexpr int kLegacyLevels[] = {30000, 20000, 10000, 400, 250, 150};
+    return BuildPriorityStringFromLevels(kLegacyLevels, std::size(kLegacyLevels), maxQuality, codec);
 }
 } // namespace
 
@@ -105,9 +115,9 @@ LRESULT LiveTab::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             AddListViewColumn(lvRooms_, 0, "", Scale(36, dpi_));
             AddListViewColumn(lvRooms_, 1, Localizer::Translate("房间号"), Scale(74, dpi_));
             AddListViewColumn(lvRooms_, 2, Localizer::Translate("主播"), Scale(110, dpi_));
-            AddListViewColumn(lvRooms_, 3, Localizer::Translate("标题"), Scale(180, dpi_));
+            AddListViewColumn(lvRooms_, 3, Localizer::Translate("标题"), Scale(152, dpi_));
             AddListViewColumn(lvRooms_, 4, Localizer::Translate("直播状态"), Scale(76, dpi_));
-            AddListViewColumn(lvRooms_, 5, Localizer::Translate("录制状态"), Scale(76, dpi_));
+            AddListViewColumn(lvRooms_, 5, Localizer::Translate("录制状态"), Scale(116, dpi_));
             AddListViewColumn(lvRooms_, 6, Localizer::Translate("自动录制"), Scale(76, dpi_));
             AddListViewColumn(lvRooms_, 7, Localizer::Translate("实时带宽"), Scale(86, dpi_));
             AddListViewColumn(lvRooms_, 8, Localizer::Translate("录制速度"), Scale(80, dpi_));
@@ -287,7 +297,7 @@ void LiveTab::RefreshLabels() {
     }
     SendMessageW(cbQuality_, CB_RESETCONTENT, 0, 0);
     std::vector<std::string> qLabels = {
-        Localizer::Translate("最高可用"), "Dolby · 30000", "4K · 20000",
+        Localizer::Translate("最高可用"), "Dolby · 30000", "HDR · 25000", "4K · 20000", "2K · 15000",
         Localizer::Translate("原画") + " · 10000", Localizer::Translate("蓝光") + " · 400",
         Localizer::Translate("超清") + " · 250", Localizer::Translate("高清") + " · 150"
     };
@@ -333,9 +343,10 @@ void LiveTab::SetupOptionsFromEngine() {
         norm += Trim(t);
     }
     int matchedQ = -1, matchedC = -1;
-    for (int qi = 0; qi < 7 && matchedQ < 0; ++qi) {
-        for (int ci = 0; ci < 4; ++ci) {
-            if (EqualsIgnoreCaseAscii(BuildPriorityString(kQualityValues[qi], kCodecValues[ci]), norm)) {
+    for (int qi = 0; qi < static_cast<int>(std::size(kQualityValues)) && matchedQ < 0; ++qi) {
+        for (int ci = 0; ci < static_cast<int>(std::size(kCodecValues)); ++ci) {
+            if (EqualsIgnoreCaseAscii(BuildPriorityString(kQualityValues[qi], kCodecValues[ci]), norm) ||
+                EqualsIgnoreCaseAscii(BuildLegacyPriorityString(kQualityValues[qi], kCodecValues[ci]), norm)) {
                 matchedQ = qi; matchedC = ci; break;
             }
         }
@@ -355,7 +366,7 @@ void LiveTab::UpdateModeDescription() {
 void LiveTab::UpdatePresetPriority() {
     int qi = static_cast<int>(SendMessageW(cbQuality_, CB_GETCURSEL, 0, 0));
     int ci = static_cast<int>(SendMessageW(cbCodec_, CB_GETCURSEL, 0, 0));
-    if (qi < 0 || qi >= 7 || ci < 0 || ci >= 4) return;
+    if (qi < 0 || qi >= static_cast<int>(std::size(kQualityValues)) || ci < 0 || ci >= static_cast<int>(std::size(kCodecValues))) return;
     SetTextUtf8(editPriority_, BuildPriorityString(kQualityValues[qi], kCodecValues[ci]));
 }
 
@@ -506,13 +517,23 @@ void LiveTab::RefreshRooms() {
             std::snprintf(b, sizeof(b), "%.0f%%", (*r.durationRatio) * 100.0);
             ratio = b;
         }
+        std::string recText = Localizer::Translate(r.recording ? "录制中" : "未录制");
+        if (r.recording && r.recordingQn > 0) {
+            std::string qLabel = Localizer::Translate(LiveEngine::FormatQnLabel(r.recordingQn));
+            std::string detail = qLabel;
+            if (!r.recordingFormat.empty()) {
+                if (!detail.empty()) detail += "·";
+                detail += r.recordingFormat;
+            }
+            if (!detail.empty()) recText += " (" + detail + ")";
+        }
         return {
             "",
             std::to_string(r.roomId),
             r.name,
             r.title,
             Localizer::Translate(r.streaming ? "直播中" : "未开播"),
-            Localizer::Translate(r.recording ? "录制中" : "未录制"),
+            recText,
             Localizer::Translate(r.autoRecord ? "已启用" : "已关闭"),
             bw,
             ratio

@@ -12,7 +12,7 @@ FlvStreamWriter::~FlvStreamWriter() {
 }
 
 void FlvStreamWriter::RequestSplitOnNextKeyframe() {
-    splitRequested_ = true;
+    splitRequested_.store(true);
 }
 
 bool FlvStreamWriter::IsVideoKeyframe(const uint8_t* p, size_t sz) const {
@@ -164,7 +164,7 @@ bool FlvStreamWriter::ProcessBuffer() {
                 }
                 lastRawTs_ = rawTs;
 
-                bool needCut = splitRequested_;
+                bool needCut = splitRequested_.load();
                 if (cutMode_ == 1 && cutAmount_ > 0 && segmentMediaMs_ >= static_cast<int64_t>(cutAmount_) * 60000LL) {
                     needCut = true;
                 } else if (cutMode_ == 2 && cutAmount_ > 0 && currentSegmentBytes_ >= static_cast<uint64_t>(cutAmount_) * 1024ULL * 1024ULL) {
@@ -172,7 +172,7 @@ bool FlvStreamWriter::ProcessBuffer() {
                 }
 
                 if (needCut && tagType == 9 && IsVideoKeyframe(payload, dataSize)) {
-                    splitRequested_ = false;
+                    splitRequested_.store(false);
                     segmentBaseTs_ = rawTs;
                     OpenNewSegment();
                 }
