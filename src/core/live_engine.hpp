@@ -4,6 +4,7 @@
 #include "core/live_flv.hpp"
 #include "core/live_hls.hpp"
 #include "core/live_merge.hpp"
+#include "core/live_replay.hpp"
 #include <windows.h>
 #include <atomic>
 #include <cstdint>
@@ -21,6 +22,13 @@ namespace bili {
 enum class LiveRecordMode { Standard = 0, RawData = 1 };
 enum class LiveCuttingMode { Disabled = 0, ByTime = 1, BySize = 2 };
 enum class LiveStreamFormat { Flv = 0, HlsFmp4 = 1, HlsTs = 2 };
+enum class LiveBackfillStrategy { Disabled = 0, QualityFirst = 1, AllowDowngrade = 2 };
+
+struct LivePlayInfoMeta {
+    int64_t liveTimeUnix = 0;
+    int64_t uid = 0;
+    bool supportsTimeshift = false; // all_special_types contains 19
+};
 
 struct LiveRecordingOptions {
     LiveRecordMode mode = LiveRecordMode::Standard;
@@ -30,12 +38,15 @@ struct LiveRecordingOptions {
     bool cutOnTitle = false;
     bool danmaku = false;
     bool saveCover = false;
+    LiveBackfillStrategy backfill = LiveBackfillStrategy::QualityFirst;
+    bool cloudReplayBackfill = true;
 };
 
 struct LiveRoomState {
     std::string id; // UUID
     int roomId = 0;
     int shortId = 0;
+    int64_t anchorUid = 0;
     std::string name;
     std::string title;
     std::string coverUrl;
@@ -47,6 +58,13 @@ struct LiveRoomState {
     int recordingQn = 0;
     std::string recordingCodec;
     std::string recordingFormat;
+    int64_t liveStartTimeUnix = 0;
+    bool backfilling = false;
+    std::string backfillMode;
+    double backfillRecoveredSec = 0.0;
+    double backfillTotalEstSec = 0.0;
+    bool cloudBackfilling = false;
+    std::string cloudBackfillStatus;
 };
 
 struct LiveStreamChoice {
@@ -93,23 +111,50 @@ public:
     void StopRoom(const std::string& id);
     void StopAll();
 
+    // Cloud replay (Phase 2)
+    LiveReplayListResult ListRoomCloudReplays(const std::string& roomUuid, int timeRange = 3, const std::atomic<bool>* cancel = nullptr);
+    std::vector<std::filesystem::path> DownloadCloudReplay(
+        const std::string& roomUuid,
+        const LiveReplayEntry& entry,
+        bool forceFullMp4 = false,
+        const std::function<void(const LiveReplayDownloadProgress&)>& onProgress = nullptr,
+        const std::atomic<bool>* cancel = nullptr);
+
     // Pure helpers (also unit-tested)
     static int ParseRoomId(const std::string& input);
     static std::string ResolveRoomInput(const std::string& input);
     static std::vector<std::pair<std::string, int>> ParseQualityPriority(const std::string& priority);
-    static std::vector<LiveStreamChoice> ParsePlayInfoStreams(const std::string& jsonBody);
+    static std::vector<LiveStreamChoice> ParsePlayInfoStreams(const std::string& jsonBody, LivePlayInfoMeta* outMeta = nullptr);
     static std::vector<LiveStreamChoice> ParseMasterM3u8Streams(const std::string& m3u8Body, const std::string& baseUrl, LiveStreamFormat format = LiveStreamFormat::HlsFmp4);
     static std::vector<int> PlanTargetQns(const std::vector<LiveStreamChoice>& probeStreams, const std::string& priority);
-    static std::vector<LiveStreamCandidate> SelectStreamCandidates(const std::vector<LiveStreamChoice>& available, const std::string& priority, bool allowFallback = true);
+    static std::vector<LiveStreamCandidate> SelectStreamCandidates(
+        const std::vector<LiveStreamChoice>& available,
+        const std::string& priority,
+        bool allowFallback = true,
+        LiveBackfillStrategy backfillStrategy = LiveBackfillStrategy::Disabled);
     static std::vector<std::string> SelectStreamUrls(const std::vector<LiveStreamChoice>& available, const std::string& priority);
     static std::string FormatQnLabel(int qn);
     static std::string FormatStreamFormatLabel(LiveStreamFormat format);
 
 private:
     struct RoomEntry {
+        struct PendingCloudBackfill {
+            std::string sessionId;
+            int roomId = 0;
+            int64_t anchorUid = 0;
+            std::string anchorName;
+            std::string title;
+            int64_t liveTimeUnix = 0;
+            int64_t missingEndUnix = 0;
+            int64_t sessionStartUnix = 0;
+            std::string baseDir;
+            int64_t queuedAtUnix = 0;
+        };
+
         std::string id;
         int roomId = 0;
         int shortId = 0;
+        int64_t anchorUid = 0;
         std::string name;
         std::string title;
         std::string coverUrl;
@@ -124,6 +169,13 @@ private:
         std::function<void()> activeSplitTrigger;
         std::mutex splitMu;
 
+        int64_t lastCloudBackfillLiveTimeUnix = 0;
+        std::optional<PendingCloudBackfill> pendingCloudBackfill;
+        std::atomic<bool> cloudBackfillRunning{false};
+        std::atomic<bool> cloudBackfillCancel{false};
+        std::mutex cloudThreadMu;
+        std::thread cloudBackfillThread;
+
         std::mutex metricsMu;
         std::optional<double> networkMibps;
         int64_t networkTimeMs = 0;
@@ -132,6 +184,15 @@ private:
         int recordingQn = 0;
         std::string recordingCodec;
         std::string recordingFormat;
+        int64_t liveStartTimeUnix = 0;
+        int64_t lastRecordedLiveTimeUnix = 0;
+        int64_t lastSessionEndUnix = 0;
+        bool backfilling = false;
+        std::string backfillMode;
+        double backfillRecoveredSec = 0.0;
+        double backfillTotalEstSec = 0.0;
+        bool cloudBackfilling = false;
+        std::string cloudBackfillStatus;
     };
 
     void SaveSettingsLocked();
@@ -144,10 +205,13 @@ private:
     void FetchRoomInfo(const std::shared_ptr<RoomEntry>& room);
     std::string EffectiveCookie(const std::string& baseCookie);
     std::optional<std::string> GetWbiKey(const std::string& cookie, const std::string& ua);
-    std::vector<LiveStreamChoice> QueryPlayInfo(int roomId, int qn, const std::string& cookie, const std::string& ua);
-    std::vector<LiveStreamCandidate> FetchStreamCandidates(int roomId);
+    std::vector<LiveStreamChoice> QueryPlayInfo(int roomId, int qn, const std::string& cookie, const std::string& ua, LivePlayInfoMeta* outMeta = nullptr);
+    std::vector<LiveStreamCandidate> FetchStreamCandidates(int roomId, LiveBackfillStrategy backfillStrategy = LiveBackfillStrategy::Disabled, LivePlayInfoMeta* outMeta = nullptr);
     std::vector<std::string> FetchStreamUrls(int roomId);
     void ScheduleAutoMerge(const std::string& sessionId, int roomId, const std::shared_ptr<RoomEntry>& room, bool waitForSettle);
+    void MaybeStartCloudBackfill(const std::shared_ptr<RoomEntry>& room);
+    void CloudBackfillWorker(const std::shared_ptr<RoomEntry>& room, RoomEntry::PendingCloudBackfill job);
+    LiveReplayConfig BuildReplayConfigLocked() const;
     void WatchLoop();
     std::shared_ptr<RoomEntry> FindRoomLocked(const std::string& id) const;
 

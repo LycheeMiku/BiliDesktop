@@ -38,6 +38,7 @@ private:
     void ToggleAutoSelected();
     void RemoveSelected();
     void OpenEvents();
+    void OpenReplays();
 
     AppContext& ctx_;
     HWND hwnd_ = nullptr;
@@ -57,6 +58,7 @@ private:
     HWND btnAuto_ = nullptr;
     HWND btnRemove_ = nullptr;
     HWND btnEvents_ = nullptr;
+    HWND btnReplays_ = nullptr;
 
     HWND btnToggleSettings_ = nullptr;
     bool settingsExpanded_ = false;
@@ -76,6 +78,10 @@ private:
     HWND cbTitleCut_ = nullptr;
     HWND cbDanmaku_ = nullptr;
     HWND cbCover_ = nullptr;
+    HWND lblBackfill_ = nullptr;
+    HWND cbBackfill_ = nullptr;
+    HWND cbCloudBackfill_ = nullptr;
+    HWND lblBackfillHint_ = nullptr;
 
     HWND lblStatus_ = nullptr;
     HWND lblNotice_ = nullptr;

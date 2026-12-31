@@ -3,6 +3,7 @@
 #include "core/utf8.hpp"
 #include "ui/listview_helpers.hpp"
 #include "ui/live_events_window.hpp"
+#include "ui/live_replay_window.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -26,6 +27,7 @@ enum {
     IDC_AUTO,
     IDC_REMOVE,
     IDC_EVENTS,
+    IDC_REPLAYS,
     IDC_TOGGLE_SETTINGS,
     IDC_MODE,
     IDC_QUALITY,
@@ -37,7 +39,37 @@ enum {
     IDC_TITLE_CUT,
     IDC_DANMAKU,
     IDC_COVER,
+    IDC_BACKFILL,
+    IDC_CLOUD_BACKFILL,
 };
+
+int BackfillToComboIndex(LiveBackfillStrategy s) {
+    switch (s) {
+        case LiveBackfillStrategy::QualityFirst: return 0;
+        case LiveBackfillStrategy::AllowDowngrade: return 1;
+        case LiveBackfillStrategy::Disabled: return 2;
+    }
+    return 0;
+}
+
+LiveBackfillStrategy ComboIndexToBackfill(int idx) {
+    switch (idx) {
+        case 1: return LiveBackfillStrategy::AllowDowngrade;
+        case 2: return LiveBackfillStrategy::Disabled;
+        default: return LiveBackfillStrategy::QualityFirst;
+    }
+}
+
+std::string FormatBackfillDuration(double seconds) {
+    int64_t total = std::max<int64_t>(0, std::llround(seconds));
+    if (total < 60) return std::to_string(total) + "s";
+    int64_t h = total / 3600;
+    int64_t m = (total % 3600) / 60;
+    int64_t s = total % 60;
+    if (h > 0) return std::to_string(h) + "h" + std::to_string(m) + "m";
+    if (s == 0) return std::to_string(m) + "m";
+    return std::to_string(m) + "m" + std::to_string(s) + "s";
+}
 
 constexpr int kQualityValues[] = {30000, 30000, 25000, 20000, 15000, 10000, 400, 250, 150};
 constexpr const char* kCodecValues[] = {"avc", "hevc", "avc-only", "hevc-only"};
@@ -117,7 +149,7 @@ LRESULT LiveTab::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             AddListViewColumn(lvRooms_, 2, Localizer::Translate("主播"), Scale(110, dpi_));
             AddListViewColumn(lvRooms_, 3, Localizer::Translate("标题"), Scale(152, dpi_));
             AddListViewColumn(lvRooms_, 4, Localizer::Translate("直播状态"), Scale(76, dpi_));
-            AddListViewColumn(lvRooms_, 5, Localizer::Translate("录制状态"), Scale(116, dpi_));
+            AddListViewColumn(lvRooms_, 5, Localizer::Translate("录制状态"), Scale(168, dpi_));
             AddListViewColumn(lvRooms_, 6, Localizer::Translate("自动录制"), Scale(76, dpi_));
             AddListViewColumn(lvRooms_, 7, Localizer::Translate("实时带宽"), Scale(86, dpi_));
             AddListViewColumn(lvRooms_, 8, Localizer::Translate("录制速度"), Scale(80, dpi_));
@@ -128,6 +160,7 @@ LRESULT LiveTab::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             btnAuto_ = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 96, 26, hwnd_, reinterpret_cast<HMENU>(IDC_AUTO), ctx_.hInstance, nullptr);
             btnRemove_ = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 82, 26, hwnd_, reinterpret_cast<HMENU>(IDC_REMOVE), ctx_.hInstance, nullptr);
             btnEvents_ = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 92, 26, hwnd_, reinterpret_cast<HMENU>(IDC_EVENTS), ctx_.hInstance, nullptr);
+            btnReplays_ = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 92, 26, hwnd_, reinterpret_cast<HMENU>(IDC_REPLAYS), ctx_.hInstance, nullptr);
 
             btnToggleSettings_ = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON | BS_LEFT, 0, 0, 160, 24, hwnd_, reinterpret_cast<HMENU>(IDC_TOGGLE_SETTINGS), ctx_.hInstance, nullptr);
 
@@ -147,12 +180,16 @@ LRESULT LiveTab::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             cbTitleCut_ = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 0, 0, 125, 24, hwnd_, reinterpret_cast<HMENU>(IDC_TITLE_CUT), ctx_.hInstance, nullptr);
             cbDanmaku_ = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 0, 0, 92, 24, hwnd_, reinterpret_cast<HMENU>(IDC_DANMAKU), ctx_.hInstance, nullptr);
             cbCover_ = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 0, 0, 112, 24, hwnd_, reinterpret_cast<HMENU>(IDC_COVER), ctx_.hInstance, nullptr);
+            lblBackfill_ = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_CENTERIMAGE, 0, 0, 72, 24, hwnd_, nullptr, ctx_.hInstance, nullptr);
+            cbBackfill_ = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST, 0, 0, 210, 160, hwnd_, reinterpret_cast<HMENU>(IDC_BACKFILL), ctx_.hInstance, nullptr);
+            cbCloudBackfill_ = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 0, 0, 136, 24, hwnd_, reinterpret_cast<HMENU>(IDC_CLOUD_BACKFILL), ctx_.hInstance, nullptr);
+            lblBackfillHint_ = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_CENTERIMAGE, 0, 0, 420, 24, hwnd_, nullptr, ctx_.hInstance, nullptr);
 
             lblStatus_ = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE, 0, 0, 500, 20, hwnd_, nullptr, ctx_.hInstance, nullptr);
             lblNotice_ = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE, 0, 0, 500, 20, hwnd_, nullptr, ctx_.hInstance, nullptr);
 
             SetFontAllChildren(hwnd_, fonts_.regular);
-            for (HWND cb : {cbMode_, cbQuality_, cbCodec_, cbCut_}) SetupComboDropHeight(cb);
+            for (HWND cb : {cbMode_, cbQuality_, cbCodec_, cbCut_, cbBackfill_}) SetupComboDropHeight(cb);
             EnableTabPageTheme(hwnd_);
             RefreshLabels();
             if (ctx_.liveEngine) {
@@ -199,12 +236,13 @@ LRESULT LiveTab::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             else if (id == IDC_AUTO && code == BN_CLICKED) ToggleAutoSelected();
             else if (id == IDC_REMOVE && code == BN_CLICKED) RemoveSelected();
             else if (id == IDC_EVENTS && code == BN_CLICKED) OpenEvents();
+            else if (id == IDC_REPLAYS && code == BN_CLICKED) OpenReplays();
             else if (id == IDC_TOGGLE_SETTINGS && code == BN_CLICKED) {
                 settingsExpanded_ = !settingsExpanded_;
                 int cmd = settingsExpanded_ ? SW_SHOW : SW_HIDE;
                 for (HWND h : {lblMode_, cbMode_, lblQuality_, cbQuality_, lblCodec_, cbCodec_, lblModeDesc_,
                                lblPriority_, editPriority_, btnSaveOptions_, lblCut_, cbCut_, editCutAmount_,
-                               cbTitleCut_, cbDanmaku_, cbCover_}) {
+                               cbTitleCut_, cbDanmaku_, cbCover_, lblBackfill_, cbBackfill_, cbCloudBackfill_, lblBackfillHint_}) {
                     ShowWindow(h, cmd);
                 }
                 RefreshLabels();
@@ -229,7 +267,9 @@ LRESULT LiveTab::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                             return CDRF_NEWFONT;
                         }
                         if (cd->iSubItem == 5) {
-                            cd->clrText = rooms_[row].recording ? RGB(178, 34, 34) : RGB(120, 120, 120);
+                            if (rooms_[row].recording) cd->clrText = RGB(178, 34, 34);
+                            else if (rooms_[row].cloudBackfilling) cd->clrText = RGB(0, 102, 204);
+                            else cd->clrText = RGB(120, 120, 120);
                             return CDRF_NEWFONT;
                         }
                     }
@@ -261,6 +301,7 @@ void LiveTab::RefreshLabels() {
     SetTextUtf8(btnAuto_, Localizer::Translate("切换自动录制"));
     SetTextUtf8(btnRemove_, Localizer::Translate("移除"));
     SetTextUtf8(btnEvents_, Localizer::Translate("录制记录"));
+    SetTextUtf8(btnReplays_, Localizer::Translate("云端回放"));
     SetTextUtf8(btnToggleSettings_, std::string(settingsExpanded_ ? "▾ " : "▸ ") + Localizer::Translate("录制设置"));
 
     SetTextUtf8(lblMode_, Localizer::Translate("录制模式"));
@@ -272,6 +313,9 @@ void LiveTab::RefreshLabels() {
     SetTextUtf8(cbTitleCut_, Localizer::Translate("标题变化时分段"));
     SetTextUtf8(cbDanmaku_, Localizer::Translate("保存弹幕"));
     SetTextUtf8(cbCover_, Localizer::Translate("保存直播封面"));
+    SetTextUtf8(lblBackfill_, Localizer::Translate("开播回溯"));
+    SetTextUtf8(cbCloudBackfill_, Localizer::Translate("下播云回放补全"));
+    SetTextUtf8(lblBackfillHint_, Localizer::Translate("标准模式生效，不设时长上限；自动适配进度条全程时移与 CDN 历史缓存，停止后自动无损合并。"));
     SetTextUtf8(lblNotice_, Localizer::Translate("提示：录制中不可修改全局设置；停止录制 30 秒后自动尝试无损合并相邻片段，原始片段始终保留。"));
 
     SetListViewColumnText(lvRooms_, 0, Localizer::Translate("选择"));
@@ -288,6 +332,7 @@ void LiveTab::RefreshLabels() {
     int qSel = static_cast<int>(SendMessageW(cbQuality_, CB_GETCURSEL, 0, 0));
     int cSel = static_cast<int>(SendMessageW(cbCodec_, CB_GETCURSEL, 0, 0));
     int cutSel = static_cast<int>(SendMessageW(cbCut_, CB_GETCURSEL, 0, 0));
+    int bfSel = static_cast<int>(SendMessageW(cbBackfill_, CB_GETCURSEL, 0, 0));
     std::string curPrio = GetTextUtf8(editPriority_);
 
     SendMessageW(cbMode_, CB_RESETCONTENT, 0, 0);
@@ -315,11 +360,17 @@ void LiveTab::RefreshLabels() {
         auto w = Localizer::TranslateW(s);
         SendMessageW(cbCut_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(w.c_str()));
     }
+    SendMessageW(cbBackfill_, CB_RESETCONTENT, 0, 0);
+    for (const char* s : {"画质优先（默认）", "优先补录（允许降级画质）", "关闭回溯"}) {
+        auto w = Localizer::TranslateW(s);
+        SendMessageW(cbBackfill_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(w.c_str()));
+    }
 
     if (mSel >= 0) SendMessageW(cbMode_, CB_SETCURSEL, mSel, 0);
     if (qSel >= 0) SendMessageW(cbQuality_, CB_SETCURSEL, qSel, 0);
     if (cSel >= 0) SendMessageW(cbCodec_, CB_SETCURSEL, cSel, 0);
     if (cutSel >= 0) SendMessageW(cbCut_, CB_SETCURSEL, cutSel, 0);
+    if (bfSel >= 0) SendMessageW(cbBackfill_, CB_SETCURSEL, bfSel, 0);
     if (!curPrio.empty()) SetTextUtf8(editPriority_, curPrio);
     UpdateModeDescription();
     Layout();
@@ -336,6 +387,8 @@ void LiveTab::SetupOptionsFromEngine() {
     SendMessageW(cbTitleCut_, BM_SETCHECK, opts.cutOnTitle ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(cbDanmaku_, BM_SETCHECK, opts.danmaku ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(cbCover_, BM_SETCHECK, opts.saveCover ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(cbBackfill_, CB_SETCURSEL, BackfillToComboIndex(opts.backfill), 0);
+    SendMessageW(cbCloudBackfill_, BM_SETCHECK, opts.cloudReplayBackfill ? BST_CHECKED : BST_UNCHECKED, 0);
 
     std::string norm;
     for (const auto& t : Split(opts.quality, ',', true)) {
@@ -375,6 +428,7 @@ void LiveTab::SaveOptions() {
     try {
         int m = static_cast<int>(SendMessageW(cbMode_, CB_GETCURSEL, 0, 0));
         int cut = static_cast<int>(SendMessageW(cbCut_, CB_GETCURSEL, 0, 0));
+        int bf = static_cast<int>(SendMessageW(cbBackfill_, CB_GETCURSEL, 0, 0));
         uint32_t amt = static_cast<uint32_t>(std::stoul(Trim(GetTextUtf8(editCutAmount_))));
         LiveRecordingOptions opts;
         opts.mode = (m == 1) ? LiveRecordMode::RawData : LiveRecordMode::Standard;
@@ -384,6 +438,8 @@ void LiveTab::SaveOptions() {
         opts.cutOnTitle = SendMessageW(cbTitleCut_, BM_GETCHECK, 0, 0) == BST_CHECKED;
         opts.danmaku = SendMessageW(cbDanmaku_, BM_GETCHECK, 0, 0) == BST_CHECKED;
         opts.saveCover = SendMessageW(cbCover_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        opts.backfill = ComboIndexToBackfill(bf);
+        opts.cloudReplayBackfill = SendMessageW(cbCloudBackfill_, BM_GETCHECK, 0, 0) == BST_CHECKED;
         ctx_.liveEngine->SetOptions(opts);
         SetTextUtf8(lblStatus_, Localizer::Translate("录制设置已保存"));
     } catch (const std::exception& ex) {
@@ -413,14 +469,14 @@ void LiveTab::Layout() {
     MoveWindow(btnAdd_, w - addW, y, addW, rowH, TRUE);
     y += rowH + gap;
 
-    int settingsH = settingsExpanded_ ? Scale(142, dpi_) : Scale(26, dpi_);
+    int settingsH = settingsExpanded_ ? Scale(174, dpi_) : Scale(26, dpi_);
     int bottomTotal = rowH + gap + settingsH + gap + Scale(44, dpi_);
     int lvH = std::max(Scale(108, dpi_), h - y - bottomTotal);
     MoveWindow(lvRooms_, 0, y, w, lvH, TRUE);
     y += lvH + gap;
 
     int x = 0;
-    for (HWND b : {btnRefresh_, btnStart_, btnStop_, btnAuto_, btnRemove_, btnEvents_}) {
+    for (HWND b : {btnRefresh_, btnStart_, btnStop_, btnAuto_, btnRemove_, btnEvents_, btnReplays_}) {
         int bw = MeasureButtonWidth(b, dpi_, 74);
         MoveWindow(b, x, y, bw, rowH, TRUE);
         x += bw + gap;
@@ -462,6 +518,16 @@ void LiveTab::Layout() {
             MoveWindow(cb, sx, y, cbW, rowH, TRUE);
             sx += cbW + Scale(8, dpi_);
         }
+        y += rowH + Scale(6, dpi_);
+
+        sx = 0;
+        int bfLW = MeasureTextWidth(lblBackfill_, dpi_) + Scale(8, dpi_);
+        int bfCbW = Scale(215, dpi_);
+        int cloudCbW = MeasureCheckboxWidth(cbCloudBackfill_, dpi_, 120);
+        MoveWindow(lblBackfill_, sx, y, bfLW, rowH, TRUE); sx += bfLW + Scale(2, dpi_);
+        MoveWindow(cbBackfill_, sx, y, bfCbW, rowH, TRUE); sx += bfCbW + Scale(10, dpi_);
+        MoveWindow(cbCloudBackfill_, sx, y, cloudCbW, rowH, TRUE); sx += cloudCbW + Scale(10, dpi_);
+        MoveWindow(lblBackfillHint_, sx, y, std::max(80, w - sx), rowH, TRUE);
         y += rowH + Scale(6, dpi_);
     }
 
@@ -526,6 +592,25 @@ void LiveTab::RefreshRooms() {
                 detail += r.recordingFormat;
             }
             if (!detail.empty()) recText += " (" + detail + ")";
+        }
+        if (r.recording) {
+            if (r.backfilling) {
+                if (r.backfillRecoveredSec > 0.0 && r.backfillTotalEstSec > r.backfillRecoveredSec) {
+                    recText += " · " + Localizer::Translate("补录") + " " +
+                               FormatBackfillDuration(r.backfillRecoveredSec) + "/" +
+                               FormatBackfillDuration(r.backfillTotalEstSec);
+                } else if (r.backfillRecoveredSec > 0.0) {
+                    recText += " · " + Localizer::Translate("补录中") + " " +
+                               FormatBackfillDuration(r.backfillRecoveredSec);
+                } else {
+                    recText += " · " + Localizer::Translate("检测回溯…");
+                }
+            } else if (r.backfillRecoveredSec > 0.0) {
+                recText += " · " + Localizer::Translate("已补录") + " " +
+                           FormatBackfillDuration(r.backfillRecoveredSec);
+            }
+        } else if (r.cloudBackfilling || !r.cloudBackfillStatus.empty()) {
+            recText += " · " + Localizer::Dynamic(r.cloudBackfillStatus.empty() ? "检测云回放…" : r.cloudBackfillStatus);
         }
         return {
             "",
@@ -678,6 +763,21 @@ void LiveTab::OpenEvents() {
         ShowLiveEventsWindow(ctx_, GetAncestor(hwnd_, GA_ROOT), ctx_.liveEngine->ReadEvents());
     } catch (const std::exception& ex) {
         SetTextUtf8(lblStatus_, Localizer::Dynamic(std::string("读取录制记录失败：") + ex.what()));
+    }
+}
+
+void LiveTab::OpenReplays() {
+    if (!ctx_.liveEngine) return;
+    auto ids = SelectedRoomIds();
+    if (ids.empty()) {
+        SetTextUtf8(lblStatus_, Localizer::Translate("请选择直播间。"));
+        return;
+    }
+    for (const auto& r : rooms_) {
+        if (r.id == ids[0]) {
+            ShowLiveReplayWindow(ctx_, GetAncestor(hwnd_, GA_ROOT), r);
+            return;
+        }
     }
 }
 

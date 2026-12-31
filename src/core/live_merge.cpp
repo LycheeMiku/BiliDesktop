@@ -124,7 +124,7 @@ std::vector<std::string> LiveSessionGrouping::RelatedFiles(const std::vector<Liv
             matched.push_back(&e);
         }
     }
-    std::sort(matched.begin(), matched.end(), [](const LiveEvent* a, const LiveEvent* b) { return a->timeUnix < b->timeUnix; });
+    std::stable_sort(matched.begin(), matched.end(), [](const LiveEvent* a, const LiveEvent* b) { return a->timeUnix < b->timeUnix; });
     std::vector<std::string> out;
     std::set<std::string> seen;
     for (const auto* e : matched) {

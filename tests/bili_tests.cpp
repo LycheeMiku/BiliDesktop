@@ -10,6 +10,7 @@
 #include "core/live_flv.hpp"
 #include "core/live_hls.hpp"
 #include "core/live_merge.hpp"
+#include "core/live_replay.hpp"
 #include "core/localizer.hpp"
 #include "core/media_download.hpp"
 #include "core/ranged_download.hpp"
@@ -174,7 +175,7 @@ void TestDownloadQueueAndCdnOrdering(const std::filesystem::path& tmpDir) {
     Expect(bili::AriaSession::IsIpv6UnreachableError("Network is unreachable"), "Detects POSIX network unreachable");
     Expect(!bili::AriaSession::IsIpv6UnreachableError("The response status is not successful. status=403"), "403 is not IPv6 unreachable");
     (void)bili::AriaSession::HasGlobalIpv6Route();
-    Expect(std::string(bili::kAppVersion) == "v1.0.3", "Application version is v1.0.3");
+    Expect(std::string(bili::kAppVersion) == "v1.0.4", "Application version is v1.0.4");
 
     // 3. Stress-test DownloadQueue with 120 queued items under maxConcurrentTasks = 4
     auto prevOpts = bili::MediaDownload::CurrentOptions();
@@ -927,6 +928,992 @@ void TestLiveFmp4RebaserAndHlsRecorder(const std::filesystem::path& tmpDir) {
     }
 }
 
+void TestLiveHlsBackfill(const std::filesystem::path& tmpDir) {
+    // 1. Pure URL helpers
+    auto r1 = bili::ParseNumericM4sSegment("https://d1--ov-gotcha207.bilivideo.com/live-bvc/123/631494079.m4s?token=abc&order=1");
+    Expect(r1.has_value() && r1->sequence == 631494079ULL && r1->filePrefix.empty() && r1->extension == ".m4s" &&
+           r1->query == "?token=abc&order=1",
+           "ParseNumericM4sSegment parses standard numeric .m4s with query");
+    Expect(r1->BuildUrl(631494078ULL, "tmshift=60") ==
+           "https://d1--ov-gotcha207.bilivideo.com/live-bvc/123/631494078.m4s?token=abc&order=1&tmshift=60",
+           "HlsNumericSegmentRef::BuildUrl appends tmshift cleanly");
+
+    auto r2 = bili::ParseNumericM4sSegment("http://127.0.0.1/live/seg_00042.m4s");
+    Expect(r2.has_value() && r2->filePrefix == "seg_" && r2->sequence == 42 && r2->digitWidth == 5 &&
+           r2->BuildUrl(7) == "http://127.0.0.1/live/seg_00007.m4s",
+           "ParseNumericM4sSegment preserves zero-padding for prefixed segments");
+    Expect(!bili::ParseNumericM4sSegment("http://127.0.0.1/live/index.m3u8").has_value(),
+           "ParseNumericM4sSegment rejects .m3u8");
+    Expect(!bili::ParseNumericM4sSegment("http://127.0.0.1/live/init.m4s").has_value(),
+           "ParseNumericM4sSegment rejects non-numeric .m4s");
+
+    Expect(bili::ParseInitUnixTimestamp("h1798716160.m4s?token=abc") == std::optional<int64_t>(1798716160),
+           "ParseInitUnixTimestamp parses h<ts>.m4s");
+    Expect(!bili::ParseInitUnixTimestamp("init.m4s").has_value(),
+           "ParseInitUnixTimestamp rejects non-timestamp init");
+
+    Expect(bili::AppendOrReplaceQueryParam("http://h/a.m3u8", "tmshift", "60") == "http://h/a.m3u8?tmshift=60",
+           "AppendOrReplaceQueryParam adds query");
+    Expect(bili::AppendOrReplaceQueryParam("http://h/a.m3u8?a=1&tmshift=10&b=2", "tmshift", "60") ==
+           "http://h/a.m3u8?a=1&b=2&tmshift=60",
+           "AppendOrReplaceQueryParam replaces existing param");
+
+    // 2. Strategy-aware stream selection
+    std::vector<bili::LiveStreamChoice> stratChoices = {
+        {"avc", 20000, {"https://cdn/avc20000.flv"}, bili::LiveStreamFormat::Flv, {}, ""},
+        {"avc", 10000, {"https://cdn/avc10000.flv"}, bili::LiveStreamFormat::Flv, {}, ""},
+        {"avc", 10000, {"https://cdn/avc10000/index.m3u8"}, bili::LiveStreamFormat::HlsFmp4, {}, ""},
+    };
+    auto sDis = bili::LiveEngine::SelectStreamCandidates(stratChoices, "avc20000,avc10000", true, bili::LiveBackfillStrategy::Disabled);
+    Expect(sDis.size() == 3 && sDis[0].qn == 20000 && sDis[1].format == bili::LiveStreamFormat::Flv && sDis[2].format == bili::LiveStreamFormat::HlsFmp4,
+           "SelectStreamCandidates Disabled keeps FLV > HLS-fMP4");
+    auto sQf = bili::LiveEngine::SelectStreamCandidates(stratChoices, "avc20000,avc10000", true, bili::LiveBackfillStrategy::QualityFirst);
+    Expect(sQf.size() == 3 && sQf[0].qn == 20000 && sQf[0].format == bili::LiveStreamFormat::Flv &&
+           sQf[1].qn == 10000 && sQf[1].format == bili::LiveStreamFormat::HlsFmp4,
+           "SelectStreamCandidates QualityFirst keeps 20000 FLV above 10000 fMP4 and prefers fMP4 at equal qn");
+    auto sAd = bili::LiveEngine::SelectStreamCandidates(stratChoices, "avc20000,avc10000", true, bili::LiveBackfillStrategy::AllowDowngrade);
+    Expect(sAd.size() == 3 && sAd[0].qn == 10000 && sAd[0].format == bili::LiveStreamFormat::HlsFmp4 &&
+           sAd[1].qn == 20000 && sAd[1].format == bili::LiveStreamFormat::Flv,
+           "SelectStreamCandidates AllowDowngrade selects highest HLS-fMP4 ahead of higher-qn FLV");
+
+    // 3. ParsePlayInfoStreams extracts live_time & all_special_types=19
+    bili::LivePlayInfoMeta meta;
+    auto metaStreams = bili::LiveEngine::ParsePlayInfoStreams(R"({
+        "code": 0,
+        "data": {
+            "live_time": 1798705805,
+            "all_special_types": [19, 32],
+            "playurl_info": {"playurl": {"stream": []}}
+        }
+    })", &meta);
+    Expect(metaStreams.empty() && meta.liveTimeUnix == 1798705805 && meta.supportsTimeshift,
+           "ParsePlayInfoStreams extracts live_time and supportsTimeshift (type 19)");
+
+    // 4. ISO BMFF helpers (track 1 = audio, track 2 = video to ensure hdlr detection isn't hardcoded!)
+    auto pushBE32 = [](std::vector<uint8_t>& buf, uint32_t v) {
+        buf.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+        buf.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+        buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+        buf.push_back(static_cast<uint8_t>(v & 0xFF));
+    };
+    auto pushBE64 = [&](std::vector<uint8_t>& buf, uint64_t v) {
+        pushBE32(buf, static_cast<uint32_t>((v >> 32) & 0xFFFFFFFF));
+        pushBE32(buf, static_cast<uint32_t>(v & 0xFFFFFFFF));
+    };
+    auto makeBox = [&](const char* type, const std::vector<uint8_t>& payload) {
+        std::vector<uint8_t> b;
+        b.reserve(8 + payload.size());
+        pushBE32(b, static_cast<uint32_t>(8 + payload.size()));
+        b.insert(b.end(), type, type + 4);
+        b.insert(b.end(), payload.begin(), payload.end());
+        return b;
+    };
+    auto makeTrack = [&](uint32_t trackId, uint32_t timescale, const char* handler) {
+        std::vector<uint8_t> tkhd(16, 0);
+        tkhd[12] = static_cast<uint8_t>((trackId >> 24) & 0xFF);
+        tkhd[13] = static_cast<uint8_t>((trackId >> 16) & 0xFF);
+        tkhd[14] = static_cast<uint8_t>((trackId >> 8) & 0xFF);
+        tkhd[15] = static_cast<uint8_t>(trackId & 0xFF);
+        std::vector<uint8_t> mdhd(16, 0);
+        mdhd[12] = static_cast<uint8_t>((timescale >> 24) & 0xFF);
+        mdhd[13] = static_cast<uint8_t>((timescale >> 16) & 0xFF);
+        mdhd[14] = static_cast<uint8_t>((timescale >> 8) & 0xFF);
+        mdhd[15] = static_cast<uint8_t>(timescale & 0xFF);
+        std::vector<uint8_t> hdlr(12, 0);
+        std::memcpy(hdlr.data() + 8, handler, 4);
+        auto mdiaP = makeBox("mdhd", mdhd);
+        auto hdlrB = makeBox("hdlr", hdlr);
+        mdiaP.insert(mdiaP.end(), hdlrB.begin(), hdlrB.end());
+        auto tp = makeBox("tkhd", tkhd);
+        auto mdia = makeBox("mdia", mdiaP);
+        tp.insert(tp.end(), mdia.begin(), mdia.end());
+        return makeBox("trak", tp);
+    };
+    auto makeInit = [&]() {
+        std::vector<uint8_t> ftypPayload = {'i','s','o','m', 0,0,0,1};
+        auto out = makeBox("ftyp", ftypPayload);
+        auto t1 = makeTrack(1, 48000, "soun");
+        auto t2 = makeTrack(2, 90000, "vide");
+        t1.insert(t1.end(), t2.begin(), t2.end());
+        auto moov = makeBox("moov", t1);
+        out.insert(out.end(), moov.begin(), moov.end());
+        return out;
+    };
+    auto makeSeg = [&](uint32_t seq, uint64_t videoTfdt, uint32_t firstSampleFlags, bool useTfhdDefault) {
+        std::vector<uint8_t> mfhdP;
+        pushBE32(mfhdP, 0);
+        pushBE32(mfhdP, seq);
+        auto moofP = makeBox("mfhd", mfhdP);
+
+        std::vector<uint8_t> tfhdP;
+        if (useTfhdDefault) {
+            pushBE32(tfhdP, 0x000020u); // default-sample-flags-present
+            pushBE32(tfhdP, 2);
+            pushBE32(tfhdP, firstSampleFlags);
+        } else {
+            pushBE32(tfhdP, 0);
+            pushBE32(tfhdP, 2);
+        }
+        std::vector<uint8_t> tfdtP;
+        tfdtP.push_back(1); tfdtP.push_back(0); tfdtP.push_back(0); tfdtP.push_back(0);
+        pushBE64(tfdtP, videoTfdt);
+        auto trafP = makeBox("tfhd", tfhdP);
+        auto tfdt = makeBox("tfdt", tfdtP);
+        trafP.insert(trafP.end(), tfdt.begin(), tfdt.end());
+        if (!useTfhdDefault) {
+            std::vector<uint8_t> trunP;
+            pushBE32(trunP, 0x000005u); // data-offset + first-sample-flags
+            pushBE32(trunP, 1);
+            pushBE32(trunP, 0);
+            pushBE32(trunP, firstSampleFlags);
+            auto trun = makeBox("trun", trunP);
+            trafP.insert(trafP.end(), trun.begin(), trun.end());
+        }
+        auto traf = makeBox("traf", trafP);
+        moofP.insert(moofP.end(), traf.begin(), traf.end());
+        auto moof = makeBox("moof", moofP);
+        auto mdat = makeBox("mdat", {0x01, 0x02, 0x03, 0x04});
+        moof.insert(moof.end(), mdat.begin(), mdat.end());
+        return moof;
+    };
+
+    auto initBytes = makeInit();
+    auto initInfo = bili::InspectFmp4Init(initBytes.data(), initBytes.size());
+    Expect(initInfo.valid && initInfo.videoTrackId == 2 && initInfo.trackTimescales[2] == 90000 && initInfo.trackTimescales[1] == 48000,
+           "InspectFmp4Init detects video track 2 via hdlr=vide");
+
+    auto segK = makeSeg(10, 900000, 0x02000000u, false);
+    auto segN = makeSeg(11, 990000, 0x01010000u, false);
+    auto segTfhd = makeSeg(12, 1080000, 0x02000000u, true);
+    auto iK = bili::InspectFmp4Segment(segK.data(), segK.size(), 2);
+    auto iN = bili::InspectFmp4Segment(segN.data(), segN.size(), 2);
+    auto iT = bili::InspectFmp4Segment(segTfhd.data(), segTfhd.size(), 2);
+    Expect(iK.valid && iK.sequenceNumber == 10 && iK.hasVideoTfdt && iK.videoTfdt == 900000 && iK.hasKeyframeFlag && iK.startsWithVideoKeyframe,
+           "InspectFmp4Segment detects trun keyframe (0x02000000)");
+    Expect(iN.valid && iN.hasKeyframeFlag && !iN.startsWithVideoKeyframe,
+           "InspectFmp4Segment detects trun non-keyframe (0x01010000)");
+    Expect(iT.valid && iT.hasKeyframeFlag && iT.startsWithVideoKeyframe,
+           "InspectFmp4Segment falls back to tfhd default_sample_flags");
+
+    auto readBE32 = [](const uint8_t* p) {
+        return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+               (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+    };
+    auto readBE64 = [&](const uint8_t* p) {
+        return (static_cast<uint64_t>(readBE32(p)) << 32) | static_cast<uint64_t>(readBE32(p + 4));
+    };
+    auto inspectWrittenMp4 = [&](const std::filesystem::path& path, uint32_t& outFirstSeq, uint64_t& outFirstTfdt, uint32_t& outCount) {
+        auto buf = bili::ReadAllBytes(path);
+        outFirstSeq = 0; outFirstTfdt = 999999; outCount = 0;
+        size_t pos = 0;
+        while (pos + 8 <= buf.size()) {
+            uint32_t sz = readBE32(buf.data() + pos);
+            if (sz < 8 || pos + sz > buf.size()) break;
+            if (std::memcmp(buf.data() + pos + 4, "moof", 4) == 0) {
+                ++outCount;
+                if (outCount == 1) {
+                    size_t mp = pos + 8, mend = pos + sz;
+                    while (mp + 8 <= mend) {
+                        uint32_t csz = readBE32(buf.data() + mp);
+                        if (std::memcmp(buf.data() + mp + 4, "mfhd", 4) == 0) outFirstSeq = readBE32(buf.data() + mp + 12);
+                        else if (std::memcmp(buf.data() + mp + 4, "traf", 4) == 0) {
+                            size_t tp = mp + 8, tend = mp + csz;
+                            while (tp + 8 <= tend) {
+                                uint32_t tcsz = readBE32(buf.data() + tp);
+                                if (std::memcmp(buf.data() + tp + 4, "tfdt", 4) == 0) outFirstTfdt = readBE64(buf.data() + tp + 12);
+                                tp += tcsz;
+                            }
+                        }
+                        mp += csz;
+                    }
+                }
+            }
+            pos += sz;
+        }
+    };
+
+    // 5. Loopback mock server test: Mode A (server-side timeshift + 403 token refresh) AND Mode B (CDN cache + sparse trap)
+    WSADATA wsa{};
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    SOCKET listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    Expect(listenSock != INVALID_SOCKET, "Backfill mock server socket created");
+    if (listenSock == INVALID_SOCKET) return;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (bind(listenSock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || listen(listenSock, 32) != 0) {
+        closesocket(listenSock);
+        Expect(false, "Backfill mock server bind/listen failed");
+        return;
+    }
+    int addrLen = sizeof(addr);
+    getsockname(listenSock, reinterpret_cast<sockaddr*>(&addr), &addrLen);
+    int port = ntohs(addr.sin_port);
+
+    std::atomic<bool> stopServer{false};
+    std::atomic<int> headHits{0};
+    std::atomic<int> hit50{0};
+    std::atomic<bool> triggered403{false};
+    std::mutex handlerMu;
+    std::vector<std::thread> handlers;
+
+    auto sendAll = [](SOCKET s, const char* data, size_t len) {
+        size_t sent = 0;
+        while (sent < len) {
+            int chunk = static_cast<int>(std::min<size_t>(len - sent, 65536));
+            int n = send(s, data + sent, chunk, 0);
+            if (n <= 0) break;
+            sent += static_cast<size_t>(n);
+        }
+    };
+
+    std::string modeALivePl =
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n#EXT-X-MAP:URI=\"init.m4s\"\n"
+        "#EXT-BILI-AUX:100|K|10|a\n#EXTINF:1.00,\n200.m4s\n#EXT-X-ENDLIST\n";
+    std::string modeAShiftPl =
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n#EXT-X-MAP:URI=\"init.m4s\"\n"
+        "#EXT-BILI-AUX:100|K|10|a\n#EXTINF:1.00,\n140.m4s\n";
+    std::string modeBLivePl =
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n#EXT-X-MAP:URI=\"h1700000000.m4s\"\n"
+        "#EXT-BILI-AUX:100|K|10|a\n#EXTINF:1.00,\n100.m4s\n#EXT-X-ENDLIST\n";
+
+    std::thread serverThread([&]() {
+        while (!stopServer.load()) {
+            SOCKET client = accept(listenSock, nullptr, nullptr);
+            if (client == INVALID_SOCKET) break;
+            std::lock_guard lock(handlerMu);
+            handlers.emplace_back([&, client]() {
+                std::string reqBuf;
+                char tmp[2048];
+                while (reqBuf.find("\r\n\r\n") == std::string::npos && reqBuf.size() < 16384) {
+                    int n = recv(client, tmp, sizeof(tmp), 0);
+                    if (n <= 0) break;
+                    reqBuf.append(tmp, static_cast<size_t>(n));
+                }
+                auto lineEnd = reqBuf.find("\r\n");
+                std::string reqLine = lineEnd != std::string::npos ? reqBuf.substr(0, lineEnd) : reqBuf;
+                if (bili::StartsWith(reqLine, "HEAD ")) ++headHits;
+                bool hasRange = bili::ToLowerAscii(reqBuf).find("\r\nrange:") != std::string::npos;
+
+                auto sendStatus = [&](const char* st) {
+                    std::string r = std::string("HTTP/1.1 ") + st + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    sendAll(client, r.data(), r.size());
+                };
+                auto sendBin = [&](const uint8_t* ptr, size_t sz, const char* ct) {
+                    if (hasRange) {
+                        size_t take = std::min<size_t>(sz, 32);
+                        std::string hdr = std::string("HTTP/1.1 206 Partial Content\r\nContent-Type: ") + ct +
+                                          "\r\nContent-Range: bytes 0-" + std::to_string(take - 1) + "/" + std::to_string(sz) +
+                                          "\r\nContent-Length: " + std::to_string(take) +
+                                          "\r\nConnection: close\r\n\r\n";
+                        sendAll(client, hdr.data(), hdr.size());
+                        sendAll(client, reinterpret_cast<const char*>(ptr), take);
+                    } else {
+                        std::string hdr = std::string("HTTP/1.1 200 OK\r\nContent-Type: ") + ct +
+                                          "\r\nContent-Length: " + std::to_string(sz) +
+                                          "\r\nConnection: close\r\n\r\n";
+                        sendAll(client, hdr.data(), hdr.size());
+                        sendAll(client, reinterpret_cast<const char*>(ptr), sz);
+                    }
+                };
+
+                // Extract target path+query from "GET <target> HTTP/1.1"
+                std::string target;
+                auto sp1 = reqLine.find(' ');
+                if (sp1 != std::string::npos) {
+                    auto sp2 = reqLine.find(' ', sp1 + 1);
+                    target = reqLine.substr(sp1 + 1, sp2 == std::string::npos ? std::string::npos : sp2 - sp1 - 1);
+                }
+                if (target.find("/modeA/") == 0) {
+                    bool hasTmshift60 = (target.find("tmshift=60") != std::string::npos);
+                    bool hasV1 = (target.find("token=v1") != std::string::npos);
+                    bool hasV2 = (target.find("token=v2") != std::string::npos);
+                    if (target.find("/modeA/index.m3u8") == 0) {
+                        const auto& body = hasTmshift60 ? modeAShiftPl : modeALivePl;
+                        sendBin(reinterpret_cast<const uint8_t*>(body.data()), body.size(), "application/vnd.apple.mpegurl");
+                    } else if (target.find("/modeA/init.m4s") == 0) {
+                        sendBin(initBytes.data(), initBytes.size(), "video/mp4");
+                    } else {
+                        std::string fn = target.substr(std::strlen("/modeA/"));
+                        auto qp = fn.find('?');
+                        if (qp != std::string::npos) fn.resize(qp);
+                        auto ref = bili::ParseNumericM4sSegment("http://x/" + fn);
+                        if (!ref) { sendStatus("404 Not Found"); }
+                        else if (ref->sequence == 200) {
+                            auto s = makeSeg(200, 200 * 90000ULL, 0x02000000u, false);
+                            sendBin(s.data(), s.size(), "video/iso.segment");
+                        } else if (ref->sequence >= 180 && ref->sequence <= 199 && hasTmshift60 && (hasV1 || hasV2)) {
+                            if (ref->sequence == 190 && hasV1 && !hasRange && !triggered403.exchange(true)) {
+                                sendStatus("403 Forbidden");
+                            } else {
+                                uint32_t flags = (ref->sequence % 2 == 0) ? 0x02000000u : 0x01010000u;
+                                auto s = makeSeg(static_cast<uint32_t>(ref->sequence), ref->sequence * 90000ULL, flags, false);
+                                sendBin(s.data(), s.size(), "video/iso.segment");
+                            }
+                        } else {
+                            sendStatus("404 Not Found");
+                        }
+                    }
+                } else if (target.find("/modeB/") == 0) {
+                    bool hasTmshift = (target.find("tmshift=") != std::string::npos);
+                    if (target.find("/modeB/index.m3u8") == 0) {
+                        if (hasTmshift) sendStatus("404 Not Found");
+                        else sendBin(reinterpret_cast<const uint8_t*>(modeBLivePl.data()), modeBLivePl.size(), "application/vnd.apple.mpegurl");
+                    } else if (target.find("/modeB/h1700000000.m4s") == 0) {
+                        sendBin(initBytes.data(), initBytes.size(), "video/mp4");
+                    } else {
+                        std::string fn = target.substr(std::strlen("/modeB/"));
+                        auto qp = fn.find('?');
+                        if (qp != std::string::npos) fn.resize(qp);
+                        auto ref = bili::ParseNumericM4sSegment("http://x/" + fn);
+                        if (!ref) { sendStatus("404 Not Found"); }
+                        else if (ref->sequence == 100) {
+                            auto s = makeSeg(100, 100 * 90000ULL, 0x02000000u, false);
+                            sendBin(s.data(), s.size(), "video/iso.segment");
+                        } else if (ref->sequence >= 85 && ref->sequence <= 99) {
+                            // 85 is non-keyframe, 86 is keyframe
+                            uint32_t flags = (ref->sequence % 2 == 0) ? 0x02000000u : 0x01010000u;
+                            auto s = makeSeg(static_cast<uint32_t>(ref->sequence), ref->sequence * 90000ULL, flags, false);
+                            sendBin(s.data(), s.size(), "video/iso.segment");
+                        } else if (ref->sequence == 50) {
+                            // Isolated stale cache hit past the 404 hole at 84!
+                            ++hit50;
+                            auto s = makeSeg(50, 50 * 90000ULL, 0x02000000u, false);
+                            sendBin(s.data(), s.size(), "video/iso.segment");
+                        } else {
+                            sendStatus("404 Not Found");
+                        }
+                    }
+                } else {
+                    sendStatus("404 Not Found");
+                }
+                closesocket(client);
+            });
+        }
+    });
+
+    // Run Mode A test (timeshift + 403 refresh)
+    {
+        bili::HlsRecordConfig cfgA;
+        cfgA.url = "http://127.0.0.1:" + std::to_string(port) + "/modeA/index.m3u8?token=v1";
+        cfgA.userAgent = "TestAgent/1.0";
+        cfgA.enableBackfill = true;
+        cfgA.hintServerTimeshift = true;
+
+        std::atomic<bool> stopRec{false}, gStop{false};
+        std::atomic<int> refreshHits{0};
+        std::vector<std::filesystem::path> liveFiles, bfFiles;
+        bool sawTimeshift = false;
+        std::vector<bili::LiveEvent> events;
+        events.push_back({"started", "sA", 1231, 1000, std::nullopt});
+
+        bili::HlsStreamRecorder recA(
+            cfgA,
+            [&](const std::string& ext) {
+                auto p = tmpDir / (L"modeA_live_" + std::to_wstring(liveFiles.size()) + bili::ToWide(ext));
+                liveFiles.push_back(p);
+                return p;
+            },
+            [&](const std::filesystem::path& p, uint64_t bytes) {
+                if (bytes > 0) events.push_back({"file", "sA", 1231, 1000, bili::PathToUtf8(p)});
+            },
+            nullptr, nullptr,
+            [&](int64_t) {
+                auto p = tmpDir / (L"modeA_bf_" + std::to_wstring(bfFiles.size()) + L".mp4");
+                bfFiles.push_back(p);
+                return p;
+            },
+            [&](const std::filesystem::path& p, uint64_t bytes, int64_t, double) {
+                if (bytes > 0) events.push_back({"file", "sA", 1231, 999, bili::PathToUtf8(p)});
+            },
+            [&](const bili::HlsBackfillStats& st) {
+                if (st.serverTimeshift) sawTimeshift = true;
+            },
+            [&]() -> std::optional<std::string> {
+                ++refreshHits;
+                return "http://127.0.0.1:" + std::to_string(port) + "/modeA/index.m3u8?token=v2";
+            });
+
+        bool okA = recA.Run(stopRec, gStop);
+        events.push_back({"ended", "sA", 1231, 1005, std::nullopt});
+
+        Expect(okA && sawTimeshift, "Mode A detects server-side timeshift (&tmshift=60)");
+        Expect(refreshHits.load() >= 1 && triggered403.load(), "Mode A refreshes query token on HTTP 403 and resumes");
+        Expect(bfFiles.size() == 1 && liveFiles.size() == 1, "Mode A writes one backfill file and one live file");
+        if (bfFiles.size() == 1 && liveFiles.size() == 1) {
+            uint32_t bfSeq = 0, bfCount = 0, lvSeq = 0, lvCount = 0;
+            uint64_t bfTfdt = 999, lvTfdt = 999;
+            inspectWrittenMp4(bfFiles[0], bfSeq, bfTfdt, bfCount);
+            inspectWrittenMp4(liveFiles[0], lvSeq, lvTfdt, lvCount);
+            Expect(bfSeq == 1 && bfTfdt == 0 && bfCount == 20, "Mode A backfill contains all 20 segments (180..199) rebased to tfdt=0 mfhd=1");
+            Expect(lvCount == 1 && lvSeq == 1 && lvTfdt == 0, "Mode A live file contains only segment 200 (zero overlap)");
+            auto ordered = bili::LiveSessionGrouping::RelatedFiles(events, 1231, "sA", 120);
+            Expect(ordered.size() == 2 && ordered[0] == bili::PathToUtf8(bfFiles[0]) && ordered[1] == bili::PathToUtf8(liveFiles[0]),
+                   "LiveSessionGrouping orders [backfill, live]");
+        }
+    }
+
+    // Run Mode B test (normal CDN cache + sparse trap at seq=50)
+    {
+        bili::HlsRecordConfig cfgB;
+        cfgB.url = "http://127.0.0.1:" + std::to_string(port) + "/modeB/index.m3u8?token=abc";
+        cfgB.userAgent = "TestAgent/1.0";
+        cfgB.enableBackfill = true;
+
+        std::atomic<bool> stopRec{false}, gStop{false};
+        std::vector<std::filesystem::path> liveFiles, bfFiles;
+        bool sawTimeshift = false;
+
+        bili::HlsStreamRecorder recB(
+            cfgB,
+            [&](const std::string& ext) {
+                auto p = tmpDir / (L"modeB_live_" + std::to_wstring(liveFiles.size()) + bili::ToWide(ext));
+                liveFiles.push_back(p);
+                return p;
+            },
+            nullptr, nullptr, nullptr,
+            [&](int64_t) {
+                auto p = tmpDir / (L"modeB_bf_" + std::to_wstring(bfFiles.size()) + L".mp4");
+                bfFiles.push_back(p);
+                return p;
+            },
+            nullptr,
+            [&](const bili::HlsBackfillStats& st) {
+                if (st.serverTimeshift) sawTimeshift = true;
+            },
+            nullptr);
+
+        bool okB = recB.Run(stopRec, gStop);
+        Expect(okB && !sawTimeshift, "Mode B falls back cleanly to CDN cache mode when tmshift=60 returns 404");
+        Expect(hit50.load() == 0, "Mode B stops at first 404 gap (84) and never hits isolated stale cache (50)");
+        Expect(bfFiles.size() == 1 && liveFiles.size() == 1, "Mode B produces backfill and live files");
+        if (bfFiles.size() == 1) {
+            uint32_t bfSeq = 0, bfCount = 0;
+            uint64_t bfTfdt = 999;
+            inspectWrittenMp4(bfFiles[0], bfSeq, bfTfdt, bfCount);
+            // 85 is non-keyframe (skipped), so 86..99 = 14 segments!
+            Expect(bfSeq == 1 && bfTfdt == 0 && bfCount == 14,
+                   "Mode B skips leading non-keyframe (85) and writes 14 keyframe-aligned segments (86..99)");
+        }
+    }
+
+    // Regression test 1: future liveStartTimeUnix must not fall through to unbounded backfill.
+    {
+        bili::HlsRecordConfig cfgFuture;
+        cfgFuture.url = "http://127.0.0.1:" + std::to_string(port) + "/modeA/index.m3u8?token=v2";
+        cfgFuture.userAgent = "TestAgent/1.0";
+        cfgFuture.enableBackfill = true;
+        cfgFuture.hintServerTimeshift = true;
+        cfgFuture.liveStartTimeUnix = bili::UnixNowSeconds() + 30;
+
+        std::atomic<bool> stopRec{false}, gStop{false};
+        std::vector<std::filesystem::path> liveFiles, bfFiles;
+
+        bili::HlsStreamRecorder recFuture(
+            cfgFuture,
+            [&](const std::string& ext) {
+                auto p = tmpDir / (L"future_live_" + std::to_wstring(liveFiles.size()) + bili::ToWide(ext));
+                liveFiles.push_back(p);
+                return p;
+            },
+            nullptr, nullptr, nullptr,
+            [&](int64_t) {
+                auto p = tmpDir / (L"future_bf_" + std::to_wstring(bfFiles.size()) + L".mp4");
+                bfFiles.push_back(p);
+                return p;
+            },
+            nullptr, nullptr, nullptr);
+
+        bool okFuture = recFuture.Run(stopRec, gStop);
+        Expect(okFuture && bfFiles.empty(), "Future liveStartTimeUnix creates zero backfill files (no fallback to 86400s)");
+    }
+
+    // Regression test 2: cancelling on first backfill progress returns promptly without deadlock.
+    {
+        bili::HlsRecordConfig cfgCancel;
+        cfgCancel.url = "http://127.0.0.1:" + std::to_string(port) + "/modeA/index.m3u8?token=v2";
+        cfgCancel.userAgent = "TestAgent/1.0";
+        cfgCancel.enableBackfill = true;
+        cfgCancel.hintServerTimeshift = true;
+
+        std::atomic<bool> stopRec{false}, gStop{false};
+        std::atomic<bool> cancelTriggered{false};
+        std::vector<std::filesystem::path> liveFiles, bfFiles;
+
+        bili::HlsStreamRecorder recCancel(
+            cfgCancel,
+            [&](const std::string& ext) {
+                auto p = tmpDir / (L"cancel_live_" + std::to_wstring(liveFiles.size()) + bili::ToWide(ext));
+                liveFiles.push_back(p);
+                return p;
+            },
+            nullptr, nullptr, nullptr,
+            [&](int64_t) {
+                auto p = tmpDir / (L"cancel_bf_" + std::to_wstring(bfFiles.size()) + L".mp4");
+                bfFiles.push_back(p);
+                return p;
+            },
+            nullptr,
+            [&](const bili::HlsBackfillStats&) {
+                if (!cancelTriggered.exchange(true)) {
+                    stopRec.store(true);
+                }
+            },
+            nullptr);
+
+        auto t0 = std::chrono::steady_clock::now();
+        recCancel.Run(stopRec, gStop);
+        auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        Expect(cancelTriggered.load() && elapsedMs < 3000,
+               "Backfill cancellation stops promptly (< 3000ms) with no deadlock");
+    }
+
+    Expect(headHits.load() == 0, "Backfill never sends HEAD requests (uses Range GET)");
+
+    stopServer.store(true);
+    closesocket(listenSock);
+    if (serverThread.joinable()) serverThread.join();
+    std::vector<std::thread> toJoin;
+    {
+        std::lock_guard lock(handlerMu);
+        toJoin = std::move(handlers);
+    }
+    for (auto& t : toJoin) {
+        if (t.joinable()) t.join();
+    }
+}
+
+void TestLiveCloudReplay(const std::filesystem::path& tmpDir) {
+    // 1. Pure helper tests
+    const std::string cookie = "SESSDATA=abc=def%3D%3D; bili_jct=csrf123; DedeUserID=424242";
+    Expect(bili::LiveReplayClient::ExtractCookieValue(cookie, "SESSDATA") == "abc=def%3D%3D",
+           "ExtractCookieValue handles '=' inside SESSDATA");
+    Expect(bili::LiveReplayClient::ExtractCookieValue(cookie, "bili_jct") == "csrf123",
+           "ExtractCookieValue extracts bili_jct");
+    Expect(bili::LiveReplayClient::ExtractCookieValue(cookie, "DedeUserID") == "424242",
+           "ExtractCookieValue extracts DedeUserID");
+    Expect(bili::LiveReplayClient::ExtractCookieValue(cookie, "MISSING").empty(),
+           "ExtractCookieValue returns empty for missing cookie");
+
+    const std::string replayJson = R"({"code":0,"message":"0","data":{"replay_info":[
+        {"replay_id":1001,"room_id":777,"live_key":"key_a","start_time":1700001000,"end_time":1700004600,
+         "live_info":{"title":"Stream A","cover":"https://img/a.jpg","live_time":1700001000},
+         "video_info":{"replay_status":30,"duration":3600,"download_url":"https://cdn/a.mp4"},
+         "alarm_info":{"code":0,"message":""}}
+    ]}})";
+    auto listOk = bili::LiveReplayClient::ParseReplayListJson(replayJson, true, 424242);
+    Expect(listOk.status == bili::LiveReplayAuthStatus::Ok && listOk.entries.size() == 1 &&
+           listOk.entries[0].replayId == 1001 && listOk.entries[0].liveKey == "key_a" &&
+           listOk.entries[0].isOwnRoom,
+           "ParseReplayListJson parses valid own replay entry");
+    auto listNull = bili::LiveReplayClient::ParseReplayListJson(R"({"code":0,"data":{"replay_info":null}})", true, 424242);
+    Expect(listNull.status == bili::LiveReplayAuthStatus::Ok && listNull.entries.empty(),
+           "ParseReplayListJson handles null replay_info");
+    Expect(bili::LiveReplayClient::ParseReplayListJson(R"({"code":-101,"message":"not login"})", false, 99).status ==
+           bili::LiveReplayAuthStatus::NotLoggedIn, "ParseReplayListJson maps -101 to NotLoggedIn");
+    Expect(bili::LiveReplayClient::ParseReplayListJson(R"({"code":301,"message":"no auth"})", false, 99).status ==
+           bili::LiveReplayAuthStatus::NoPermission, "ParseReplayListJson maps 301 to NoPermission");
+
+    const std::string sliceJson = R"({"code":0,"data":{"list":[
+        {"start_time":200,"end_time":300,"stream":"http://x/s2.m3u8","type":2},
+        {"start_time":100,"end_time":200,"stream":"http://x/s1.m3u8","type":2}
+    ]}})";
+    bili::LiveReplayAuthStatus sliceSt = bili::LiveReplayAuthStatus::ApiError;
+    auto slices = bili::LiveReplayClient::ParseSliceStreamsJson(sliceJson, &sliceSt);
+    Expect(sliceSt == bili::LiveReplayAuthStatus::Ok && slices.size() == 2 &&
+           slices[0].startTime == 100 && slices[1].startTime == 200,
+           "ParseSliceStreamsJson sorts slices by start_time");
+    Expect(bili::LiveReplayClient::ParseSliceStreamsJson(R"({"code":0,"data":{"list":null}})").empty(),
+           "ParseSliceStreamsJson handles null list");
+
+    int dlCode = -1;
+    auto dlInfo = bili::LiveReplayClient::ParseAnchorDownloadJson(
+        R"({"code":0,"data":{"record":{"status":30,"estimated_time":10,"current_time":5,"merge_time":1},
+            "download_url":"http://cdn/full.mp4","download_url_list":["http://cdn/full.mp4","http://cdn/full2.mp4"]}})",
+        &dlCode);
+    Expect(dlCode == 0 && dlInfo.status == 30 && dlInfo.urls.size() == 2,
+           "ParseAnchorDownloadJson deduplicates URLs and parses status 30");
+    auto polled = bili::LiveReplayClient::ParseUidRecordStatusJson(
+        R"({"code":0,"data":{"list":[{"record_id":999,"status":10},{"record_id":1001,"status":-30,"toast":"bad stream"}]}})",
+        1001);
+    Expect(polled.has_value() && polled->status == -30 && polled->toast == "bad stream",
+           "ParseUidRecordStatusJson finds target record_id and toast");
+
+    // MatchReplayForSession
+    Expect(bili::LiveReplayClient::MatchReplayForSession(listOk.entries, 777, 1700001000).has_value(),
+           "MatchReplayForSession matches exact start time");
+    Expect(bili::LiveReplayClient::MatchReplayForSession(listOk.entries, 777, 1700001200).has_value(),
+           "MatchReplayForSession matches within +/-200s drift");
+    Expect(!bili::LiveReplayClient::MatchReplayForSession(listOk.entries, 888, 1700001000).has_value(),
+           "MatchReplayForSession rejects wrong room");
+    Expect(!bili::LiveReplayClient::MatchReplayForSession(listOk.entries, 777, 1700010000).has_value(),
+           "MatchReplayForSession rejects distant broadcast");
+
+    // 2. Loopback mock HTTP server end-to-end tests
+    auto putBe32 = [](std::vector<uint8_t>& v, size_t off, uint32_t val) {
+        v[off] = static_cast<uint8_t>((val >> 24) & 0xFF);
+        v[off + 1] = static_cast<uint8_t>((val >> 16) & 0xFF);
+        v[off + 2] = static_cast<uint8_t>((val >> 8) & 0xFF);
+        v[off + 3] = static_cast<uint8_t>(val & 0xFF);
+    };
+    auto appendBe32 = [](std::vector<uint8_t>& v, uint32_t val) {
+        v.push_back(static_cast<uint8_t>((val >> 24) & 0xFF));
+        v.push_back(static_cast<uint8_t>((val >> 16) & 0xFF));
+        v.push_back(static_cast<uint8_t>((val >> 8) & 0xFF));
+        v.push_back(static_cast<uint8_t>(val & 0xFF));
+    };
+    auto makeBox = [&](const char* type, const std::vector<uint8_t>& payload) {
+        std::vector<uint8_t> b(8 + payload.size());
+        putBe32(b, 0, static_cast<uint32_t>(b.size()));
+        std::memcpy(b.data() + 4, type, 4);
+        if (!payload.empty()) std::memcpy(b.data() + 8, payload.data(), payload.size());
+        return b;
+    };
+    auto makeFullBox = [&](const char* type, uint8_t ver, uint32_t flags, const std::vector<uint8_t>& body) {
+        std::vector<uint8_t> p(4 + body.size());
+        p[0] = ver;
+        p[1] = static_cast<uint8_t>((flags >> 16) & 0xFF);
+        p[2] = static_cast<uint8_t>((flags >> 8) & 0xFF);
+        p[3] = static_cast<uint8_t>(flags & 0xFF);
+        if (!body.empty()) std::memcpy(p.data() + 4, body.data(), body.size());
+        return makeBox(type, p);
+    };
+    auto concatVec = [](std::vector<uint8_t>& dst, const std::vector<uint8_t>& src) {
+        dst.insert(dst.end(), src.begin(), src.end());
+    };
+    auto makeInit = [&]() {
+        std::vector<uint8_t> tkhdBody(16, 0);
+        putBe32(tkhdBody, 8, 1);
+        std::vector<uint8_t> mdhdBody(16, 0);
+        putBe32(mdhdBody, 8, 90000);
+        std::vector<uint8_t> hdlrBody(12, 0);
+        std::memcpy(hdlrBody.data() + 4, "vide", 4);
+        std::vector<uint8_t> mdia;
+        concatVec(mdia, makeFullBox("mdhd", 0, 0, mdhdBody));
+        concatVec(mdia, makeFullBox("hdlr", 0, 0, hdlrBody));
+        std::vector<uint8_t> trak;
+        concatVec(trak, makeFullBox("tkhd", 0, 0, tkhdBody));
+        concatVec(trak, makeBox("mdia", mdia));
+        std::vector<uint8_t> ftypPayload{'i','s','o','m',0,0,0,1};
+        std::vector<uint8_t> init;
+        concatVec(init, makeBox("ftyp", ftypPayload));
+        concatVec(init, makeBox("moov", makeBox("trak", trak)));
+        return init;
+    };
+    auto makeSeg = [&](uint32_t seq, uint64_t tfdt) {
+        std::vector<uint8_t> mfhdBody; appendBe32(mfhdBody, seq);
+        std::vector<uint8_t> tfhdBody; appendBe32(tfhdBody, 1);
+        std::vector<uint8_t> tfdtBody;
+        appendBe32(tfdtBody, static_cast<uint32_t>(tfdt >> 32));
+        appendBe32(tfdtBody, static_cast<uint32_t>(tfdt & 0xFFFFFFFFULL));
+        std::vector<uint8_t> traf;
+        concatVec(traf, makeFullBox("tfhd", 0, 0, tfhdBody));
+        concatVec(traf, makeFullBox("tfdt", 1, 0, tfdtBody));
+        std::vector<uint8_t> moof;
+        concatVec(moof, makeFullBox("mfhd", 0, 0, mfhdBody));
+        concatVec(moof, makeBox("traf", traf));
+        std::vector<uint8_t> seg;
+        concatVec(seg, makeBox("moof", moof));
+        concatVec(seg, makeBox("mdat", {0x01, 0x02, 0x03, 0x04}));
+        return seg;
+    };
+    auto inspectMp4 = [](const std::filesystem::path& path, uint32_t& firstSeq, uint64_t& firstTfdt, uint32_t& moofCount) {
+        auto bytes = bili::ReadAllBytes(path);
+        auto read32 = [&](size_t o) {
+            return (uint32_t(bytes[o]) << 24) | (uint32_t(bytes[o+1]) << 16) | (uint32_t(bytes[o+2]) << 8) | uint32_t(bytes[o+3]);
+        };
+        auto read64 = [&](size_t o) { return (uint64_t(read32(o)) << 32) | uint64_t(read32(o + 4)); };
+        moofCount = 0; firstSeq = 0; firstTfdt = 0;
+        size_t pos = 0;
+        while (pos + 8 <= bytes.size()) {
+            uint32_t sz = read32(pos);
+            if (sz < 8 || pos + sz > bytes.size()) break;
+            if (std::memcmp(bytes.data() + pos + 4, "moof", 4) == 0) {
+                ++moofCount;
+                size_t mp = pos + 8;
+                while (mp + 8 <= pos + sz) {
+                    uint32_t csz = read32(mp);
+                    if (csz < 8 || mp + csz > pos + sz) break;
+                    if (moofCount == 1 && std::memcmp(bytes.data() + mp + 4, "mfhd", 4) == 0 && csz >= 16) {
+                        firstSeq = read32(mp + 12);
+                    } else if (moofCount == 1 && std::memcmp(bytes.data() + mp + 4, "traf", 4) == 0) {
+                        size_t tp = mp + 8;
+                        while (tp + 8 <= mp + csz) {
+                            uint32_t tsz = read32(tp);
+                            if (tsz < 8 || tp + tsz > mp + csz) break;
+                            if (std::memcmp(bytes.data() + tp + 4, "tfdt", 4) == 0 && tsz >= 20 && bytes[tp + 8] == 1) {
+                                firstTfdt = read64(tp + 12);
+                            }
+                            tp += tsz;
+                        }
+                    }
+                    mp += csz;
+                }
+            }
+            pos += sz;
+        }
+    };
+
+    const auto initBytes = makeInit();
+    const std::string fakeMp4Bytes = "FTYP_FAKE_FULL_MP4_REPLAY_PAYLOAD_0123456789ABCDEF";
+    const std::string fakeTsSeg(188, 0x47);
+
+    WSADATA wsa{};
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    SOCKET listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    bind(listenSock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    int addrLen = sizeof(addr);
+    getsockname(listenSock, reinterpret_cast<sockaddr*>(&addr), &addrLen);
+    int port = ntohs(addr.sin_port);
+    listen(listenSock, 32);
+
+    std::atomic<bool> stopServer{false};
+    std::atomic<int> dlPostCount{0};
+    std::atomic<int> pollPostCount{0};
+    std::atomic<bool> sawCsrfInPost{false};
+    std::mutex handlerMu;
+    std::vector<std::thread> handlers;
+
+    std::thread serverThread([&]() {
+        while (!stopServer.load()) {
+            fd_set fds;
+            FD_ZERO(&fds);
+            FD_SET(listenSock, &fds);
+            timeval tv{0, 50000};
+            if (select(0, &fds, nullptr, nullptr, &tv) <= 0) continue;
+            SOCKET client = accept(listenSock, nullptr, nullptr);
+            if (client == INVALID_SOCKET) continue;
+            std::lock_guard lock(handlerMu);
+            handlers.emplace_back([&, client]() {
+                std::string raw;
+                char buf[4096];
+                size_t headerEnd = std::string::npos;
+                size_t contentLength = 0;
+                for (;;) {
+                    int n = recv(client, buf, sizeof(buf), 0);
+                    if (n <= 0) break;
+                    raw.append(buf, n);
+                    if (headerEnd == std::string::npos) {
+                        headerEnd = raw.find("\r\n\r\n");
+                        if (headerEnd != std::string::npos) {
+                            std::string hdrs = bili::ToLowerAscii(raw.substr(0, headerEnd));
+                            auto clPos = hdrs.find("content-length:");
+                            if (clPos != std::string::npos) {
+                                auto lineEnd = hdrs.find("\r\n", clPos);
+                                try {
+                                    contentLength = static_cast<size_t>(std::stoul(bili::Trim(hdrs.substr(clPos + 15, lineEnd - (clPos + 15)))));
+                                } catch (...) {}
+                            }
+                        }
+                    }
+                    if (headerEnd != std::string::npos && raw.size() >= headerEnd + 4 + contentLength) break;
+                }
+                auto sendResp = [&](const char* status, const char* ctype, const void* data, size_t len) {
+                    std::string hdr = std::string("HTTP/1.1 ") + status + "\r\nContent-Type: " + ctype +
+                                      "\r\nContent-Length: " + std::to_string(len) + "\r\nConnection: close\r\n\r\n";
+                    send(client, hdr.data(), static_cast<int>(hdr.size()), 0);
+                    if (len > 0) send(client, reinterpret_cast<const char*>(data), static_cast<int>(len), 0);
+                };
+                auto sendJson = [&](const std::string& j) {
+                    sendResp("200 OK", "application/json", j.data(), j.size());
+                };
+                auto lineEnd = raw.find("\r\n");
+                std::string reqLine = (lineEnd == std::string::npos) ? raw : raw.substr(0, lineEnd);
+                auto sp1 = reqLine.find(' ');
+                auto sp2 = (sp1 == std::string::npos) ? std::string::npos : reqLine.find(' ', sp1 + 1);
+                std::string target = (sp1 != std::string::npos && sp2 != std::string::npos) ? reqLine.substr(sp1 + 1, sp2 - sp1 - 1) : "/";
+                std::string reqBody = (headerEnd != std::string::npos && raw.size() >= headerEnd + 4) ? raw.substr(headerEnd + 4) : "";
+                std::string base = "http://127.0.0.1:" + std::to_string(port);
+
+                if (target.find("/xlive/app-blink/v1/anchorVideo/AnchorGetReplayList") == 0) {
+                    sendJson(R"({"code":0,"message":"0","data":{"replay_info":[{"replay_id":2001,"room_id":777,"live_key":"own_key","start_time":1700001000,"end_time":1700002000,"live_info":{"title":"Own Stream"},"video_info":{"replay_status":30,"duration":1000}}]}})");
+                } else if (target.find("/xlive/app-blink/v1/anchorVideo/GetSliceStream") == 0) {
+                    sendJson(R"({"code":0,"message":"0","data":{"list":[{"start_time":1700001000,"end_time":1700002000,"stream":")" + base + R"(/vod/fmp4/index.m3u8","type":2}]}})");
+                } else if (target.find("/xlive/web-room/v1/videoService/GetOtherSliceList") == 0) {
+                    if (target.find("live_uid=999") != std::string::npos) {
+                        sendJson(R"({"code":301,"message":"no permission"})");
+                    } else {
+                        sendJson(R"({"code":0,"message":"0","data":{"replay_info":[{"replay_id":3001,"room_id":888,"live_key":"other_key","start_time":1700001000,"end_time":1700001500,"live_info":{"title":"Other Stream"},"video_info":{"replay_status":2,"duration":500}}]}})");
+                    }
+                } else if (target.find("/xlive/web-room/v1/videoService/GetUserSliceStream") == 0) {
+                    sendJson(R"({"code":0,"message":"0","data":{"list":[{"start_time":1700001000,"end_time":1700001500,"stream":")" + base + R"(/vod/ts/index.m3u8","type":2}]}})");
+                } else if (target == "/vod/fmp4/index.m3u8") {
+                    std::string pl = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MAP:URI=\"init.m4s\"\n"
+                                     "#EXTINF:1.0,\n1.m4s\n#EXTINF:1.0,\n2.m4s\n#EXTINF:1.0,\n3.m4s\n"
+                                     "#EXTINF:1.0,\n4.m4s\n#EXTINF:1.0,\n5.m4s\n#EXTINF:1.0,\n6.m4s\n#EXT-X-ENDLIST\n";
+                    sendResp("200 OK", "application/vnd.apple.mpegurl", pl.data(), pl.size());
+                } else if (target == "/vod/fmp4/init.m4s") {
+                    sendResp("200 OK", "video/mp4", initBytes.data(), initBytes.size());
+                } else if (target.find("/vod/fmp4/") == 0 && bili::EndsWith(target, ".m4s")) {
+                    std::string stem = target.substr(std::strlen("/vod/fmp4/"));
+                    stem.resize(stem.size() - 4);
+                    uint32_t seq = static_cast<uint32_t>(std::stoul(stem));
+                    auto seg = makeSeg(seq, uint64_t(100 + seq) * 90000ULL);
+                    sendResp("200 OK", "video/iso.segment", seg.data(), seg.size());
+                } else if (target == "/vod/ts/index.m3u8") {
+                    std::string pl = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n"
+                                     "#EXTINF:2.0,\n1.ts\n#EXTINF:2.0,\n2.ts\n#EXTINF:2.0,\n3.ts\n#EXTINF:2.0,\n4.ts\n#EXT-X-ENDLIST\n";
+                    sendResp("200 OK", "application/vnd.apple.mpegurl", pl.data(), pl.size());
+                } else if (target.find("/vod/ts/") == 0 && bili::EndsWith(target, ".ts")) {
+                    sendResp("200 OK", "video/mp2t", fakeTsSeg.data(), fakeTsSeg.size());
+                } else if (target == "/xlive/app-blink/v1/anchorVideo/AnchorVideoDownload") {
+                    if (reqBody.find("csrf=csrf123") != std::string::npos) sawCsrfInPost.store(true);
+                    if (reqBody.find("record_id=2999") != std::string::npos) {
+                        sendJson(R"({"code":0,"message":"0","data":{"record":{"record_id":2999,"status":-30,"toast":"synthesis failed test"}}})");
+                    } else {
+                        int n = dlPostCount.fetch_add(1);
+                        if (n == 0) {
+                            sendJson(R"({"code":0,"message":"0","data":{"record":{"record_id":2001,"status":10}}})");
+                        } else {
+                            sendJson(R"({"code":0,"message":"0","data":{"record":{"record_id":2001,"status":30},"download_url_list":[")" + base + R"(/vod/full.mp4"]}})");
+                        }
+                    }
+                } else if (target == "/xlive/app-blink/v1/anchorVideo/GetAnchorVideoUidRecord") {
+                    int p = pollPostCount.fetch_add(1);
+                    if (p == 0) {
+                        sendJson(R"({"code":0,"message":"0","data":{"list":[{"record_id":2001,"status":10}]}})");
+                    } else {
+                        sendJson(R"({"code":0,"message":"0","data":{"list":[{"record_id":2001,"status":30}]}})");
+                    }
+                } else if (target == "/vod/full.mp4") {
+                    sendResp("200 OK", "video/mp4", fakeMp4Bytes.data(), fakeMp4Bytes.size());
+                } else {
+                    sendResp("404 Not Found", "text/plain", "not found", 9);
+                }
+                closesocket(client);
+            });
+        }
+    });
+
+    const std::string apiBase = "http://127.0.0.1:" + std::to_string(port);
+
+    // 2a. Own room: AnchorGetReplayList + GetSliceStream (fMP4 VOD 6 segments rebased)
+    {
+        bili::LiveReplayConfig cfg;
+        cfg.cookie = cookie;
+        cfg.userAgent = "TestAgent/1.0";
+        cfg.apiBaseUrl = apiBase;
+        cfg.synthPollIntervalMs = 50;
+        auto res = bili::LiveReplayClient::ListRoomReplays(cfg, 777, 424242, 3);
+        Expect(res.status == bili::LiveReplayAuthStatus::Ok && res.isOwnRoom && res.entries.size() == 1,
+               "Own room ListRoomReplays hits AnchorGetReplayList");
+        auto files = bili::LiveReplayClient::DownloadReplaySlicesOrMp4(
+            cfg, res.entries[0], 1700001000, 1700001500,
+            [&](int64_t, bool) { return tmpDir / L"own_slice"; });
+        Expect(files.size() == 1 && bili::EndsWith(bili::PathToUtf8(files[0]), ".mp4"),
+               "Own room slice download produces .mp4");
+        if (files.size() == 1) {
+            uint32_t seq = 0, count = 0; uint64_t tfdt = 999;
+            inspectMp4(files[0], seq, tfdt, count);
+            Expect(seq == 1 && tfdt == 0 && count == 6,
+                   "Own room fMP4 VOD contains 6 segments rebased to mfhd=1, tfdt=0");
+        }
+    }
+
+    // 2b. Authorized other anchor: GetOtherSliceList + GetUserSliceStream (TS VOD 4 segments)
+    {
+        bili::LiveReplayConfig cfg;
+        cfg.cookie = cookie;
+        cfg.userAgent = "TestAgent/1.0";
+        cfg.apiBaseUrl = apiBase;
+        auto res = bili::LiveReplayClient::ListRoomReplays(cfg, 888, 555555, 3);
+        Expect(res.status == bili::LiveReplayAuthStatus::Ok && !res.isOwnRoom && res.entries.size() == 1,
+               "Authorized other anchor hits GetOtherSliceList");
+        auto files = bili::LiveReplayClient::DownloadReplaySlicesOrMp4(
+            cfg, res.entries[0], 1700001000, 1700001500,
+            [&](int64_t, bool) { return tmpDir / L"other_slice"; });
+        Expect(files.size() == 1 && bili::EndsWith(bili::PathToUtf8(files[0]), ".ts"),
+               "Authorized other anchor TS VOD produces .ts");
+        if (files.size() == 1) {
+            Expect(std::filesystem::file_size(files[0]) == 4 * fakeTsSeg.size(),
+                   "Authorized other anchor TS VOD contains all 4 segments in exact byte count");
+        }
+    }
+
+    // 2c. Unauthorized other anchor: code 301 -> NoPermission
+    {
+        bili::LiveReplayConfig cfg;
+        cfg.cookie = cookie;
+        cfg.userAgent = "TestAgent/1.0";
+        cfg.apiBaseUrl = apiBase;
+        auto res = bili::LiveReplayClient::ListRoomReplays(cfg, 999, 999, 3);
+        Expect(res.status == bili::LiveReplayAuthStatus::NoPermission,
+               "Unauthorized other anchor returns NoPermission");
+    }
+
+    // 2d. Own room AnchorVideoDownload + GetAnchorVideoUidRecord polling + full MP4 download
+    {
+        bili::LiveReplayConfig cfg;
+        cfg.cookie = cookie;
+        cfg.userAgent = "TestAgent/1.0";
+        cfg.apiBaseUrl = apiBase;
+        cfg.synthPollIntervalMs = 50;
+        cfg.synthMaxWaitSeconds = 10;
+        bili::LiveReplayEntry entry;
+        entry.replayId = 2001;
+        entry.liveKey = "own_key";
+        entry.isOwnRoom = true;
+        auto dest = tmpDir / L"full_cloud_replay.mp4";
+        auto saved = bili::LiveReplayClient::SynthesizeAndDownloadOwnReplayMp4(cfg, entry, dest);
+        Expect(sawCsrfInPost.load() && dlPostCount.load() >= 2 && pollPostCount.load() >= 2,
+               "Synthesis flow sends csrf, polls status 10->30, and re-requests download URL");
+        auto actual = bili::ReadAllTextUtf8(saved);
+        Expect(actual == fakeMp4Bytes, "Full synthesized MP4 bytes match server payload");
+    }
+
+    // 2e. Synthesis failure (status -30) surfaces server toast
+    {
+        bili::LiveReplayConfig cfg;
+        cfg.cookie = cookie;
+        cfg.userAgent = "TestAgent/1.0";
+        cfg.apiBaseUrl = apiBase;
+        cfg.synthPollIntervalMs = 50;
+        bili::LiveReplayEntry failEntry;
+        failEntry.replayId = 2999;
+        failEntry.liveKey = "bad_key";
+        failEntry.isOwnRoom = true;
+        bool threwToast = false;
+        try {
+            bili::LiveReplayClient::SynthesizeAndDownloadOwnReplayMp4(cfg, failEntry, tmpDir / L"fail.mp4");
+        } catch (const std::exception& ex) {
+            threwToast = (std::string(ex.what()).find("synthesis failed test") != std::string::npos);
+        }
+        Expect(threwToast, "Synthesis status -30 throws server toast message");
+    }
+
+    stopServer.store(true);
+    closesocket(listenSock);
+    if (serverThread.joinable()) serverThread.join();
+    std::vector<std::thread> toJoin;
+    {
+        std::lock_guard lock(handlerMu);
+        toJoin = std::move(handlers);
+    }
+    for (auto& t : toJoin) {
+        if (t.joinable()) t.join();
+    }
+
+    // 3. LiveRecordingOptions::cloudReplayBackfill JSON round-trip persistence
+    auto stateDir = tmpDir / L"live-state-replay";
+    {
+        bili::LiveEngine eng("", stateDir, 30);
+        Expect(eng.Options().cloudReplayBackfill, "cloudReplayBackfill defaults to true");
+        auto opts = eng.Options();
+        opts.cloudReplayBackfill = false;
+        eng.SetOptions(opts);
+    }
+    {
+        bili::LiveEngine eng2("", stateDir, 30);
+        Expect(!eng2.Options().cloudReplayBackfill, "cloudReplayBackfill persists false across reload");
+    }
+}
+
 void TestQrBitmap() {
     HBITMAP bmp = bili::ui::CreateQrBitmap("https://passport.bilibili.com/h5-app/passport/login/scan?navhide=1", 220);
     Expect(bmp != nullptr, "CreateQrBitmap generates valid HBITMAP");
@@ -951,6 +1938,8 @@ int main() {
         TestLiveFlvAndGrouping(tmpDir);
         TestLiveQualityNegotiationAndMasterM3u8();
         TestLiveFmp4RebaserAndHlsRecorder(tmpDir);
+        TestLiveHlsBackfill(tmpDir);
+        TestLiveCloudReplay(tmpDir);
         TestQrBitmap();
     } catch (const std::exception& ex) {
         std::cerr << "[EXCEPTION] " << ex.what() << "\n";

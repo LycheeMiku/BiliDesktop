@@ -107,7 +107,8 @@ LRESULT CALLBACK LiveEventsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                 while (idx >= 0) {
                     if (idx < static_cast<int>(st->events.size())) {
                         const auto& ev = st->events[idx];
-                        if (ev.kind == "file" && ev.path && !Trim(*ev.path).empty()) {
+                        if ((ev.kind == "file" || ev.kind == "cloud-backfill-file" || ev.kind == "cloud-replay-file") &&
+                            ev.path && !Trim(*ev.path).empty()) {
                             files.push_back(*ev.path);
                             rooms.insert(ev.roomId);
                         }

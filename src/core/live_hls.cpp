@@ -5,10 +5,12 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <thread>
 #include <unordered_set>
 
@@ -342,6 +344,332 @@ bool IsValidFmp4Init(const uint8_t* data, size_t size) {
     return BoxIs(first, "ftyp") || BoxIs(first, "moov");
 }
 
+namespace {
+
+bool IsValidSegmentTopBox(const uint8_t* data, size_t size) {
+    if (!data || size < 8) return false;
+    uint32_t sz = ReadBE32(data);
+    if (sz != 0 && sz != 1 && sz < 8) return false;
+    const char* t = reinterpret_cast<const char*>(data + 4);
+    static const char* kValidTypes[] = {"moof", "sidx", "styp", "ftyp", "free", "prft", "emsg"};
+    for (const char* valid : kValidTypes) {
+        if (std::memcmp(t, valid, 4) == 0) return true;
+    }
+    return false;
+}
+
+bool ExtractQueryFromUrl(const std::string& url, std::string& outQuery) {
+    auto qpos = url.find('?');
+    if (qpos == std::string::npos) {
+        outQuery.clear();
+        return false;
+    }
+    auto hpos = url.find('#', qpos);
+    outQuery = (hpos == std::string::npos) ? url.substr(qpos) : url.substr(qpos, hpos - qpos);
+    return !outQuery.empty();
+}
+
+bool IsDigitsAscii(std::string_view s) {
+    if (s.empty()) return false;
+    return std::all_of(s.begin(), s.end(), [](unsigned char c) { return c >= '0' && c <= '9'; });
+}
+
+} // namespace
+
+std::string HlsNumericSegmentRef::BuildUrl(uint64_t seq, const std::string& extraParam) const {
+    std::string numStr = std::to_string(seq);
+    if (!filePrefix.empty() && numStr.size() < digitWidth) {
+        numStr.insert(0, digitWidth - numStr.size(), '0');
+    }
+    std::string url = dirPrefix + filePrefix + numStr + extension + query;
+    if (!extraParam.empty()) {
+        auto eq = extraParam.find('=');
+        if (eq != std::string::npos) {
+            url = AppendOrReplaceQueryParam(url, extraParam.substr(0, eq), extraParam.substr(eq + 1));
+        } else {
+            url += (url.find('?') == std::string::npos ? "?" : "&") + extraParam;
+        }
+    }
+    return url;
+}
+
+std::string AppendOrReplaceQueryParam(const std::string& url, const std::string& key, const std::string& value) {
+    if (key.empty()) return url;
+    std::string fragment;
+    std::string base = url;
+    auto hpos = base.find('#');
+    if (hpos != std::string::npos) {
+        fragment = base.substr(hpos);
+        base.resize(hpos);
+    }
+    auto qpos = base.find('?');
+    std::string pathPart = (qpos == std::string::npos) ? base : base.substr(0, qpos);
+    std::string queryPart = (qpos == std::string::npos) ? "" : base.substr(qpos + 1);
+
+    std::vector<std::string> kept;
+    for (const auto& part : Split(queryPart, '&', true)) {
+        auto eq = part.find('=');
+        std::string k = (eq == std::string::npos) ? part : part.substr(0, eq);
+        if (k != key) kept.push_back(part);
+    }
+    kept.push_back(key + "=" + value);
+
+    std::string out = pathPart + "?";
+    for (size_t i = 0; i < kept.size(); ++i) {
+        if (i > 0) out.push_back('&');
+        out += kept[i];
+    }
+    out += fragment;
+    return out;
+}
+
+std::optional<HlsNumericSegmentRef> ParseNumericM4sSegment(const std::string& resolvedUrl) {
+    std::string clean = Trim(resolvedUrl);
+    if (clean.empty()) return std::nullopt;
+    auto hpos = clean.find('#');
+    if (hpos != std::string::npos) clean.resize(hpos);
+
+    auto qpos = clean.find('?');
+    std::string pathPart = (qpos == std::string::npos) ? clean : clean.substr(0, qpos);
+    std::string queryPart = (qpos == std::string::npos) ? "" : clean.substr(qpos);
+
+    auto slash = pathPart.rfind('/');
+    if (slash == std::string::npos) return std::nullopt;
+
+    std::string dirPrefix = pathPart.substr(0, slash + 1);
+    std::string fileName = pathPart.substr(slash + 1);
+    if (fileName.size() <= 4) return std::nullopt;
+
+    std::string ext = fileName.substr(fileName.size() - 4);
+    if (!EqualsIgnoreCaseAscii(ext, ".m4s")) return std::nullopt;
+
+    std::string stem = fileName.substr(0, fileName.size() - 4);
+    size_t digitStart = stem.size();
+    while (digitStart > 0 && stem[digitStart - 1] >= '0' && stem[digitStart - 1] <= '9') {
+        --digitStart;
+    }
+    if (digitStart == stem.size()) return std::nullopt;
+
+    std::string filePrefix = stem.substr(0, digitStart);
+    std::string digits = stem.substr(digitStart);
+    uint64_t seq = 0;
+    try {
+        seq = std::stoull(digits);
+    } catch (...) {
+        return std::nullopt;
+    }
+
+    HlsNumericSegmentRef ref;
+    ref.dirPrefix = std::move(dirPrefix);
+    ref.filePrefix = std::move(filePrefix);
+    ref.sequence = seq;
+    ref.digitWidth = digits.size();
+    ref.extension = std::move(ext);
+    ref.query = std::move(queryPart);
+    return ref;
+}
+
+std::optional<int64_t> ParseInitUnixTimestamp(const std::string& initUri) {
+    std::string clean = Trim(initUri);
+    auto qpos = clean.find('?');
+    if (qpos != std::string::npos) clean.resize(qpos);
+    auto slash = clean.rfind('/');
+    std::string base = (slash == std::string::npos) ? clean : clean.substr(slash + 1);
+    if (base.size() != 15) return std::nullopt; // "h" + 10 digits + ".m4s"
+    if (base[0] != 'h' && base[0] != 'H') return std::nullopt;
+    if (!EqualsIgnoreCaseAscii(std::string_view(base).substr(11, 4), ".m4s")) return std::nullopt;
+    std::string_view digits = std::string_view(base).substr(1, 10);
+    if (!IsDigitsAscii(digits)) return std::nullopt;
+    try {
+        return std::stoll(std::string(digits));
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+Fmp4InitInfo InspectFmp4Init(const uint8_t* data, size_t size) {
+    Fmp4InitInfo info;
+    if (!IsValidFmp4Init(data, size)) return info;
+    info.valid = true;
+
+    size_t off = 0;
+    BoxHeader top;
+    while (ReadBoxHeader(data, off, size, top)) {
+        if (BoxIs(top, "moov")) {
+            size_t moovEnd = top.offset + top.totalSize;
+            size_t moovPos = top.offset + top.headerSize;
+            BoxHeader trak;
+            while (ReadBoxHeader(data, moovPos, moovEnd, trak)) {
+                if (BoxIs(trak, "trak")) {
+                    uint32_t trackId = 0;
+                    uint32_t timescale = 0;
+                    bool isVideo = false;
+                    size_t trakEnd = trak.offset + trak.totalSize;
+                    size_t trakPos = trak.offset + trak.headerSize;
+                    BoxHeader child;
+                    while (ReadBoxHeader(data, trakPos, trakEnd, child)) {
+                        const uint8_t* p = data + child.offset + child.headerSize;
+                        size_t pSize = child.totalSize - child.headerSize;
+                        if (BoxIs(child, "tkhd") && pSize >= 16) {
+                            uint8_t ver = p[0];
+                            if (ver == 0 && pSize >= 16) trackId = ReadBE32(p + 12);
+                            else if (ver == 1 && pSize >= 24) trackId = ReadBE32(p + 20);
+                        } else if (BoxIs(child, "mdia")) {
+                            size_t mdiaEnd = child.offset + child.totalSize;
+                            size_t mdiaPos = child.offset + child.headerSize;
+                            BoxHeader mchild;
+                            while (ReadBoxHeader(data, mdiaPos, mdiaEnd, mchild)) {
+                                const uint8_t* mp = data + mchild.offset + mchild.headerSize;
+                                size_t mpSize = mchild.totalSize - mchild.headerSize;
+                                if (BoxIs(mchild, "mdhd") && mpSize >= 16) {
+                                    uint8_t ver = mp[0];
+                                    if (ver == 0 && mpSize >= 16) timescale = ReadBE32(mp + 12);
+                                    else if (ver == 1 && mpSize >= 24) timescale = ReadBE32(mp + 20);
+                                } else if (BoxIs(mchild, "hdlr") && mpSize >= 12) {
+                                    if (std::memcmp(mp + 8, "vide", 4) == 0) isVideo = true;
+                                }
+                                mdiaPos += mchild.totalSize;
+                            }
+                        }
+                        trakPos += child.totalSize;
+                    }
+                    if (trackId > 0 && timescale > 0) {
+                        info.trackTimescales[trackId] = timescale;
+                    }
+                    if (isVideo && trackId > 0 && info.videoTrackId == 0) {
+                        info.videoTrackId = trackId;
+                    }
+                }
+                moovPos += trak.totalSize;
+            }
+        }
+        off += top.totalSize;
+    }
+
+    if (info.videoTrackId == 0 && !info.trackTimescales.empty()) {
+        if (info.trackTimescales.contains(1)) info.videoTrackId = 1;
+        else info.videoTrackId = info.trackTimescales.begin()->first;
+    }
+    return info;
+}
+
+Fmp4SegmentInfo InspectFmp4Segment(const uint8_t* data, size_t size, uint32_t videoTrackId) {
+    Fmp4SegmentInfo info;
+    if (!data || size < 8) return info;
+
+    auto readTfdt = [](const uint8_t* p, size_t pSize, uint64_t& value) -> bool {
+        if (pSize < 8) return false;
+        uint8_t ver = p[0];
+        if (ver == 0) {
+            value = ReadBE32(p + 4);
+            return true;
+        }
+        if (ver == 1 && pSize >= 12) {
+            value = ReadBE64(p + 4);
+            return true;
+        }
+        return false;
+    };
+
+    size_t off = 0;
+    BoxHeader top;
+    bool capturedVideoTraf = false;
+    while (ReadBoxHeader(data, off, size, top)) {
+        if (BoxIs(top, "moof")) {
+            info.hasMoof = true;
+            size_t moofEnd = top.offset + top.totalSize;
+            size_t mp = top.offset + top.headerSize;
+            BoxHeader child;
+            while (ReadBoxHeader(data, mp, moofEnd, child)) {
+                if (BoxIs(child, "mfhd")) {
+                    size_t pSize = child.totalSize - child.headerSize;
+                    if (pSize >= 8 && info.sequenceNumber == 0) {
+                        info.sequenceNumber = ReadBE32(data + child.offset + child.headerSize + 4);
+                    }
+                } else if (BoxIs(child, "traf")) {
+                    uint32_t trackId = 0;
+                    bool hasTfdt = false;
+                    uint64_t tfdtVal = 0;
+                    bool hasDefaultSampleFlags = false;
+                    uint32_t defaultSampleFlags = 0;
+                    bool hasTrunFlags = false;
+                    uint32_t trunFirstFlags = 0;
+
+                    size_t trafEnd = child.offset + child.totalSize;
+                    size_t tp = child.offset + child.headerSize;
+                    BoxHeader tc;
+                    while (ReadBoxHeader(data, tp, trafEnd, tc)) {
+                        const uint8_t* tcp = data + tc.offset + tc.headerSize;
+                        size_t tcSize = tc.totalSize - tc.headerSize;
+                        if (BoxIs(tc, "tfhd") && tcSize >= 8) {
+                            uint32_t tfFlags = (static_cast<uint32_t>(tcp[1]) << 16) |
+                                               (static_cast<uint32_t>(tcp[2]) << 8) |
+                                               static_cast<uint32_t>(tcp[3]);
+                            trackId = ReadBE32(tcp + 4);
+                            if ((tfFlags & 0x000020u) != 0) {
+                                size_t fo = 8;
+                                if (tfFlags & 0x000001u) fo += 8; // base-data-offset
+                                if (tfFlags & 0x000002u) fo += 4; // sample-description-index
+                                if (tfFlags & 0x000008u) fo += 4; // default-sample-duration
+                                if (tfFlags & 0x000010u) fo += 4; // default-sample-size
+                                if (fo + 4 <= tcSize) {
+                                    defaultSampleFlags = ReadBE32(tcp + fo);
+                                    hasDefaultSampleFlags = true;
+                                }
+                            }
+                        } else if (BoxIs(tc, "tfdt")) {
+                            if (readTfdt(tcp, tcSize, tfdtVal)) hasTfdt = true;
+                        } else if (BoxIs(tc, "trun") && !hasTrunFlags && tcSize >= 8) {
+                            uint32_t trFlags = (static_cast<uint32_t>(tcp[1]) << 16) |
+                                               (static_cast<uint32_t>(tcp[2]) << 8) |
+                                               static_cast<uint32_t>(tcp[3]);
+                            uint32_t sampleCount = ReadBE32(tcp + 4);
+                            size_t ro = 8;
+                            if (trFlags & 0x000001u) ro += 4; // data-offset
+                            if ((trFlags & 0x000004u) != 0 && ro + 4 <= tcSize) {
+                                trunFirstFlags = ReadBE32(tcp + ro);
+                                hasTrunFlags = true;
+                            } else if ((trFlags & 0x000400u) != 0 && sampleCount > 0) {
+                                size_t so = ro;
+                                if (trFlags & 0x000100u) so += 4; // sample-duration
+                                if (trFlags & 0x000200u) so += 4; // sample-size
+                                if (so + 4 <= tcSize) {
+                                    trunFirstFlags = ReadBE32(tcp + so);
+                                    hasTrunFlags = true;
+                                }
+                            }
+                        }
+                        tp += tc.totalSize;
+                    }
+
+                    bool isTarget = (videoTrackId > 0) ? (trackId == videoTrackId) : (!capturedVideoTraf);
+                    if (isTarget && !capturedVideoTraf) {
+                        capturedVideoTraf = true;
+                        if (hasTfdt) {
+                            info.hasVideoTfdt = true;
+                            info.videoTfdt = tfdtVal;
+                        }
+                        if (hasTrunFlags) {
+                            info.hasKeyframeFlag = true;
+                            info.startsWithVideoKeyframe = ((trunFirstFlags & 0x00010000u) == 0);
+                        } else if (hasDefaultSampleFlags) {
+                            info.hasKeyframeFlag = true;
+                            info.startsWithVideoKeyframe = ((defaultSampleFlags & 0x00010000u) == 0);
+                        }
+                    }
+                }
+                mp += child.totalSize;
+            }
+        } else if (BoxIs(top, "mdat")) {
+            info.hasMdat = true;
+        }
+        off += top.totalSize;
+    }
+
+    info.valid = (info.hasMoof && info.hasMdat);
+    return info;
+}
+
 void Fmp4Rebaser::LoadInitSegment(const uint8_t* data, size_t size) {
     trackTimescales_.clear();
     Reset();
@@ -574,16 +902,687 @@ std::vector<uint8_t> Fmp4Rebaser::ProcessSegment(const uint8_t* data, size_t siz
     return out;
 }
 
+namespace {
+
+constexpr int kBackfillConcurrency = 4;
+constexpr uint64_t kMaxPrefetchAhead = 12;
+constexpr int kMaxBackfillEpochs = 8;
+constexpr uint64_t kNoLiveTimeMaxSteps = 86400;
+constexpr auto kProactiveTokenRefreshInterval = std::chrono::minutes(35);
+
+// NEVER use HEAD for Bilibili HLS-fMP4 probing: ov-gotcha207 falsely returns 404 on HEAD.
+// Returns HTTP status (200/206 on valid BMFF header, 403/404/etc. on miss/error, 0 on network error).
+int ProbeSegmentExists(
+    const std::string& startUrl,
+    const HlsRecordConfig& cfg,
+    const std::atomic<bool>& stopA,
+    const std::atomic<bool>& stopB,
+    bool& outExists) {
+    outExists = false;
+    std::string current = startUrl;
+    for (int hop = 0; hop < 6; ++hop) {
+        if (stopA.load() || stopB.load()) return 0;
+        HttpRequest req;
+        req.url = current;
+        req.userAgent = cfg.userAgent;
+        req.referer = cfg.referer;
+        req.extraHeaders.emplace_back("Range", "bytes=0-31");
+        if (!cfg.origin.empty() && IsBilibiliCookieHost(current)) {
+            req.extraHeaders.emplace_back("Origin", cfg.origin);
+        }
+        if (!cfg.cookie.empty() && IsBilibiliCookieHost(current)) {
+            req.cookie = cfg.cookie;
+        }
+        req.followRedirects = false;
+        req.autoDecompress = false;
+        req.connectTimeoutMs = 8000;
+        req.receiveTimeoutMs = 10000;
+
+        std::vector<uint8_t> head;
+        head.reserve(32);
+        std::string location;
+        int status = 0;
+        try {
+            status = HttpClient::StreamGet(
+                req,
+                [&](const uint8_t* data, size_t len, std::optional<int64_t>) -> bool {
+                    if (stopA.load() || stopB.load()) return false;
+                    size_t take = std::min<size_t>(len, 32 - head.size());
+                    if (take > 0) head.insert(head.end(), data, data + take);
+                    return head.size() < 8; // Stop as soon as 8 bytes arrive
+                },
+                &stopA,
+                nullptr,
+                &location,
+                nullptr);
+        } catch (...) {
+            return 0;
+        }
+
+        if (IsRedirectStatus(status) && !location.empty()) {
+            current = HttpClient::ResolveRelativeUrl(current, location);
+            continue;
+        }
+        if ((status == 206 || status == 200) && IsValidSegmentTopBox(head.data(), head.size())) {
+            outExists = true;
+        }
+        return status;
+    }
+    return 0;
+}
+
+struct BackfillEpoch {
+    std::vector<uint8_t> initBytes;
+    Fmp4InitInfo initInfo;
+    std::string initDedupKey;
+    HlsNumericSegmentRef segRef;
+    uint64_t startSeq = 0;
+    uint64_t endSeqExclusive = 0;
+    int64_t anchorWallUnix = 0;
+    uint64_t anchorSeq = 0;
+    double targetDurationSec = 1.0;
+    bool hasCeilingTfdt = false;
+    uint64_t ceilingVideoTfdt = 0;
+};
+
+struct BackfillContext {
+    HlsRecordConfig cfg;
+    std::string effectivePlaylistUrl;
+    std::string liveInitKey;
+    std::string liveInitUri;
+    std::vector<uint8_t> liveInitBytes;
+    Fmp4InitInfo liveInitInfo;
+    HlsNumericSegmentRef liveSegRef;
+    bool hasLiveVideoTfdt = false;
+    uint64_t liveVideoTfdt = 0;
+    double targetDurationSec = 1.0;
+    int64_t liveAnchorWallUnix = 0;
+    HlsStreamRecorder::OpenBackfillFn openBackfill;
+    HlsStreamRecorder::ClosedBackfillFn onBackfillClosed;
+    HlsStreamRecorder::OnBackfillProgressFn onBackfillProgress;
+    HlsStreamRecorder::RefreshUrlFn refreshUrl;
+};
+
+void RunFmp4BackfillWorker(
+    BackfillContext ctx,
+    const std::atomic<bool>& stopRequested,
+    const std::atomic<bool>& globalStopping) {
+    HlsBackfillStats stats;
+    stats.active = true;
+    auto lastProgressEmit = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+    auto emitProgress = [&](bool force) {
+        if (!ctx.onBackfillProgress) return;
+        auto now = std::chrono::steady_clock::now();
+        if (force || (now - lastProgressEmit) >= std::chrono::milliseconds(250)) {
+            lastProgressEmit = now;
+            ctx.onBackfillProgress(stats);
+        }
+    };
+
+    struct FinishGuard {
+        HlsBackfillStats& stats;
+        HlsStreamRecorder::OnBackfillProgressFn& cb;
+        ~FinishGuard() {
+            stats.active = false;
+            if (cb) cb(stats);
+        }
+    } finishGuard{stats, ctx.onBackfillProgress};
+
+    emitProgress(true);
+
+    std::mutex queryMu;
+    std::string sharedQuery = ctx.liveSegRef.query;
+    std::string sharedPlaylistUrl = ctx.effectivePlaylistUrl;
+    auto lastTokenRefresh = std::chrono::steady_clock::now();
+    bool hasRefreshedOnce = false;
+
+    auto getActiveQuery = [&]() -> std::string {
+        std::lock_guard lock(queryMu);
+        return sharedQuery;
+    };
+    auto getActivePlaylistUrl = [&]() -> std::string {
+        std::lock_guard lock(queryMu);
+        return sharedPlaylistUrl;
+    };
+    auto tryRefreshToken = [&](bool force, const std::string& failedQuery = "") -> bool {
+        if (!ctx.refreshUrl || stopRequested.load() || globalStopping.load()) return false;
+        {
+            std::lock_guard lock(queryMu);
+            if (force && !failedQuery.empty() && sharedQuery != failedQuery) {
+                return true; // Another worker already refreshed the token
+            }
+            auto elapsed = std::chrono::steady_clock::now() - lastTokenRefresh;
+            if (!force && elapsed < kProactiveTokenRefreshInterval) return false;
+            if (force && hasRefreshedOnce && elapsed < std::chrono::seconds(10)) return false;
+        }
+        std::optional<std::string> refreshed;
+        try { refreshed = ctx.refreshUrl(); } catch (...) { return false; }
+        if (!refreshed || refreshed->empty()) return false;
+        std::string newQuery;
+        ExtractQueryFromUrl(*refreshed, newQuery);
+        if (newQuery.empty()) return false;
+        std::lock_guard lock(queryMu);
+        sharedQuery = std::move(newQuery);
+        sharedPlaylistUrl = *refreshed;
+        lastTokenRefresh = std::chrono::steady_clock::now();
+        hasRefreshedOnce = true;
+        return true;
+    };
+
+    auto probeWithRefresh = [&](const HlsNumericSegmentRef& ref, uint64_t seq, const std::string& extraParam) -> bool {
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (stopRequested.load() || globalStopping.load()) return false;
+            HlsNumericSegmentRef copy = ref;
+            std::string usedQuery = getActiveQuery();
+            copy.query = usedQuery;
+            std::string url = copy.BuildUrl(seq, extraParam);
+            bool exists = false;
+            int status = ProbeSegmentExists(url, ctx.cfg, stopRequested, globalStopping, exists);
+            if (status == 403 && attempt == 0 && tryRefreshToken(true, usedQuery)) continue;
+            return exists;
+        }
+        return false;
+    };
+
+    double segDur = std::max(0.5, ctx.targetDurationSec);
+    uint64_t liveStartSeq = ctx.liveSegRef.sequence;
+
+    // Step 1: Auto-detect Mode A (server-side full timeshift via &tmshift=60) vs Mode B (CDN cache).
+    bool serverTimeshift = false;
+    {
+        std::string probeUrl = AppendOrReplaceQueryParam(getActivePlaylistUrl(), "tmshift", "60");
+        std::string eff;
+        try {
+            auto resp = FetchWithRedirects(probeUrl, ctx.cfg, kMaxPlaylistBytes, true,
+                                           eff, stopRequested, globalStopping);
+            if (resp.statusCode == 200 && !resp.body.empty()) {
+                auto shiftedPl = ParseHlsMediaPlaylist(resp.body, eff);
+                if (!shiftedPl.segments.empty()) {
+                    auto shiftedRef = ParseNumericM4sSegment(shiftedPl.segments[0].uri);
+                    if (shiftedRef) {
+                        uint64_t minBackSegs = std::clamp<uint64_t>(
+                            static_cast<uint64_t>(std::floor(20.0 / segDur)), 4ULL, 15ULL);
+                        bool movedBack = (shiftedRef->sequence < liveStartSeq &&
+                                          (liveStartSeq - shiftedRef->sequence) >= minBackSegs);
+                        bool diffInit = (!shiftedPl.initDedupKey.empty() && shiftedPl.initDedupKey != ctx.liveInitKey);
+                        if (movedBack || diffInit) {
+                            serverTimeshift = true;
+                        }
+                    }
+                }
+            }
+        } catch (...) {}
+    }
+
+    if (stopRequested.load() || globalStopping.load()) return;
+
+    stats.serverTimeshift = serverTimeshift;
+    const std::string extraParam = serverTimeshift ? "tmshift=60" : "";
+
+    auto computeMaxStepsBack = [&](uint64_t anchorSeq, int64_t anchorWall, const std::string& initUri, bool allowBeforeInit) -> uint64_t {
+        uint64_t maxSteps = kNoLiveTimeMaxSteps;
+        if (ctx.cfg.liveStartTimeUnix > 0) {
+            double bounded = static_cast<double>(anchorWall - ctx.cfg.liveStartTimeUnix) + 15.0;
+            maxSteps = (bounded > 0.0) ? static_cast<uint64_t>(std::ceil(bounded / segDur)) : 0;
+        }
+        if (!allowBeforeInit) {
+            if (auto initTs = ParseInitUnixTimestamp(initUri)) {
+                double bounded = static_cast<double>(anchorWall - *initTs) + 15.0;
+                uint64_t initCap = (bounded > 0.0) ? static_cast<uint64_t>(std::ceil(bounded / segDur)) : 0;
+                maxSteps = std::min(maxSteps, initCap);
+            }
+        }
+        return std::min(maxSteps, anchorSeq);
+    };
+
+    // Step 2: Unbounded exponential backward probe stopping at the FIRST miss, then binary search.
+    auto findEarliestInEpoch = [&](const HlsNumericSegmentRef& ref, uint64_t anchorSeq, uint64_t maxStepsBack) -> std::optional<uint64_t> {
+        if (maxStepsBack == 0 || anchorSeq == 0) return std::nullopt;
+        if (!probeWithRefresh(ref, anchorSeq - 1, extraParam)) return std::nullopt;
+
+        uint64_t lastHit = 1;
+        uint64_t firstMiss = 0;
+        uint64_t step = 2;
+        while (step <= maxStepsBack) {
+            if (stopRequested.load() || globalStopping.load()) return std::nullopt;
+            if (probeWithRefresh(ref, anchorSeq - step, extraParam)) {
+                lastHit = step;
+                if (step == maxStepsBack) break;
+                if (step > maxStepsBack / 2) step = maxStepsBack;
+                else step *= 2;
+            } else {
+                firstMiss = step;
+                break;
+            }
+        }
+
+        uint64_t earliestDelta = lastHit;
+        if (firstMiss > lastHit + 1) {
+            uint64_t lo = lastHit;
+            uint64_t hi = firstMiss;
+            while (lo + 1 < hi) {
+                if (stopRequested.load() || globalStopping.load()) return std::nullopt;
+                uint64_t mid = lo + (hi - lo) / 2;
+                if (probeWithRefresh(ref, anchorSeq - mid, extraParam)) lo = mid;
+                else hi = mid;
+            }
+            earliestDelta = lo;
+        }
+        return anchorSeq - earliestDelta;
+    };
+
+    // Step 3: Collect epochs (current epoch + any earlier mid-broadcast epochs in Mode A).
+    std::vector<BackfillEpoch> epochs;
+    {
+        uint64_t maxSteps = computeMaxStepsBack(liveStartSeq, ctx.liveAnchorWallUnix, ctx.liveInitUri, serverTimeshift);
+        auto earliestOpt = findEarliestInEpoch(ctx.liveSegRef, liveStartSeq, maxSteps);
+        if (earliestOpt && *earliestOpt < liveStartSeq) {
+            BackfillEpoch cur;
+            cur.initBytes = ctx.liveInitBytes;
+            cur.initInfo = ctx.liveInitInfo;
+            cur.initDedupKey = ctx.liveInitKey;
+            cur.segRef = ctx.liveSegRef;
+            cur.startSeq = *earliestOpt;
+            cur.endSeqExclusive = liveStartSeq;
+            cur.anchorWallUnix = ctx.liveAnchorWallUnix;
+            cur.anchorSeq = liveStartSeq;
+            cur.targetDurationSec = segDur;
+            cur.hasCeilingTfdt = ctx.hasLiveVideoTfdt;
+            cur.ceilingVideoTfdt = ctx.liveVideoTfdt;
+            epochs.push_back(std::move(cur));
+        }
+    }
+
+    if (serverTimeshift && ctx.cfg.liveStartTimeUnix > 0 && !epochs.empty()) {
+        auto coversEpoch = [&](const std::string& dirPrefix, const std::string& filePrefix, uint64_t seq) {
+            for (const auto& ep : epochs) {
+                if (ep.segRef.dirPrefix == dirPrefix && ep.segRef.filePrefix == filePrefix &&
+                    seq >= ep.startSeq && seq < ep.endSeqExclusive) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        int64_t earliestWall = epochs.front().anchorWallUnix -
+            static_cast<int64_t>(std::llround(static_cast<double>(epochs.front().anchorSeq - epochs.front().startSeq) * segDur));
+
+        while (earliestWall > ctx.cfg.liveStartTimeUnix + 60 &&
+               static_cast<int>(epochs.size()) < kMaxBackfillEpochs &&
+               !stopRequested.load() && !globalStopping.load()) {
+            int64_t probeShiftSec = (ctx.liveAnchorWallUnix - earliestWall) + 30;
+            if (probeShiftSec <= 10) break;
+            std::string shiftUrl = AppendOrReplaceQueryParam(getActivePlaylistUrl(), "tmshift", std::to_string(probeShiftSec));
+            std::string eff;
+            HttpResponse resp;
+            try {
+                resp = FetchWithRedirects(shiftUrl, ctx.cfg, kMaxPlaylistBytes, true,
+                                          eff, stopRequested, globalStopping);
+            } catch (...) { break; }
+            if (resp.statusCode != 200 || resp.body.empty()) break;
+
+            auto prevPl = ParseHlsMediaPlaylist(resp.body, eff);
+            if (!prevPl.isFmp4 || prevPl.initUri.empty() || prevPl.segments.empty()) break;
+            auto prevRefOpt = ParseNumericM4sSegment(prevPl.segments[0].uri);
+            if (!prevRefOpt) break;
+            if (coversEpoch(prevRefOpt->dirPrefix, prevRefOpt->filePrefix, prevRefOpt->sequence)) break;
+            if (prevPl.initDedupKey == epochs.front().initDedupKey &&
+                prevRefOpt->sequence >= epochs.front().startSeq) {
+                break;
+            }
+
+            // Fetch previous epoch's init segment (try with tmshift=60 first, fallback without).
+            std::string initEff;
+            HttpResponse initResp;
+            try {
+                std::string initUrlShift = AppendOrReplaceQueryParam(prevPl.initUri, "tmshift", "60");
+                initResp = FetchWithRedirects(initUrlShift, ctx.cfg, kMaxInitBytes, false,
+                                              initEff, stopRequested, globalStopping);
+                if (initResp.statusCode != 200 ||
+                    !IsValidFmp4Init(reinterpret_cast<const uint8_t*>(initResp.body.data()), initResp.body.size())) {
+                    initResp = FetchWithRedirects(prevPl.initUri, ctx.cfg, kMaxInitBytes, false,
+                                                  initEff, stopRequested, globalStopping);
+                }
+            } catch (...) { break; }
+            if (initResp.statusCode != 200 ||
+                !IsValidFmp4Init(reinterpret_cast<const uint8_t*>(initResp.body.data()), initResp.body.size())) {
+                break;
+            }
+
+            std::vector<uint8_t> initBytes(reinterpret_cast<const uint8_t*>(initResp.body.data()),
+                                           reinterpret_cast<const uint8_t*>(initResp.body.data()) + initResp.body.size());
+            auto initInfo = InspectFmp4Init(initBytes.data(), initBytes.size());
+
+            // Walk forward up to +40 segments to find the exact end of this earlier epoch.
+            uint64_t prevLast = prevRefOpt->sequence;
+            for (uint64_t fwd = 1; fwd <= 40; ++fwd) {
+                if (stopRequested.load() || globalStopping.load()) break;
+                if (probeWithRefresh(*prevRefOpt, prevRefOpt->sequence + fwd, extraParam)) {
+                    prevLast = prevRefOpt->sequence + fwd;
+                } else {
+                    break;
+                }
+            }
+            uint64_t prevEndExcl = prevLast + 1;
+            int64_t prevAnchorWall = ctx.liveAnchorWallUnix - probeShiftSec +
+                static_cast<int64_t>(std::llround(static_cast<double>(prevEndExcl - prevRefOpt->sequence) * segDur));
+            uint64_t prevMaxSteps = computeMaxStepsBack(prevEndExcl, prevAnchorWall, prevPl.initUri, true);
+            uint64_t prevStart = findEarliestInEpoch(*prevRefOpt, prevEndExcl, prevMaxSteps).value_or(prevRefOpt->sequence);
+
+            BackfillEpoch prevEpoch;
+            prevEpoch.initBytes = std::move(initBytes);
+            prevEpoch.initInfo = std::move(initInfo);
+            prevEpoch.initDedupKey = prevPl.initDedupKey;
+            prevEpoch.segRef = std::move(*prevRefOpt);
+            prevEpoch.startSeq = prevStart;
+            prevEpoch.endSeqExclusive = prevEndExcl;
+            prevEpoch.anchorWallUnix = prevAnchorWall;
+            prevEpoch.anchorSeq = prevEndExcl;
+            prevEpoch.targetDurationSec = prevPl.targetDurationSec > 0.1 ? prevPl.targetDurationSec : segDur;
+            epochs.insert(epochs.begin(), std::move(prevEpoch));
+
+            earliestWall = epochs.front().anchorWallUnix -
+                static_cast<int64_t>(std::llround(static_cast<double>(epochs.front().anchorSeq - epochs.front().startSeq) * epochs.front().targetDurationSec));
+        }
+    }
+
+    if (epochs.empty() || stopRequested.load() || globalStopping.load()) return;
+
+    double totalEstSec = 0.0;
+    for (const auto& ep : epochs) {
+        if (ep.endSeqExclusive > ep.startSeq) {
+            totalEstSec += static_cast<double>(ep.endSeqExclusive - ep.startSeq) * ep.targetDurationSec;
+        }
+    }
+    stats.estimatedTotalSeconds = totalEstSec;
+    emitProgress(true);
+
+    // Step 4: Forward download with 4-way bounded sliding window, strictly ordered writer & auto token refresh.
+    for (const auto& epoch : epochs) {
+        if (stopRequested.load() || globalStopping.load()) break;
+        if (epoch.endSeqExclusive <= epoch.startSeq) continue;
+
+        struct FetchedSeg {
+            bool ok = false;
+            bool missing = false;
+            std::vector<uint8_t> data;
+        };
+
+        std::mutex bufMu;
+        std::condition_variable cvSpace;
+        std::condition_variable cvReady;
+        std::map<uint64_t, FetchedSeg> readyBuf;
+        uint64_t nextFetchSeq = epoch.startSeq;
+        uint64_t nextWriteSeq = epoch.startSeq;
+        std::atomic<bool> epochAbort{false};
+
+        auto workerFn = [&]() {
+            struct WakeWriterGuard {
+                std::condition_variable& cv;
+                ~WakeWriterGuard() { cv.notify_all(); }
+            } wakeGuard{cvReady};
+            while (!stopRequested.load() && !globalStopping.load() && !epochAbort.load()) {
+                uint64_t seq = 0;
+                {
+                    std::unique_lock lock(bufMu);
+                    auto spacePred = [&]() {
+                        return stopRequested.load() || globalStopping.load() || epochAbort.load() ||
+                               nextFetchSeq >= epoch.endSeqExclusive ||
+                               (nextFetchSeq - nextWriteSeq) < kMaxPrefetchAhead;
+                    };
+                    while (!cvSpace.wait_for(lock, std::chrono::milliseconds(100), spacePred)) {}
+                    if (stopRequested.load() || globalStopping.load() || epochAbort.load() ||
+                        nextFetchSeq >= epoch.endSeqExclusive) {
+                        return;
+                    }
+                    seq = nextFetchSeq++;
+                }
+
+                tryRefreshToken(false);
+
+                FetchedSeg result;
+                for (int attempt = 0; attempt < 3; ++attempt) {
+                    if (stopRequested.load() || globalStopping.load() || epochAbort.load()) break;
+                    HlsNumericSegmentRef refCopy = epoch.segRef;
+                    std::string usedQuery = getActiveQuery();
+                    refCopy.query = usedQuery;
+                    std::string url = refCopy.BuildUrl(seq, extraParam);
+                    std::string eff;
+                    HttpResponse resp;
+                    try {
+                        resp = FetchWithRedirects(url, ctx.cfg, kMaxSegmentBytes, false,
+                                                  eff, stopRequested, globalStopping);
+                    } catch (...) {
+                        if (stopRequested.load() || globalStopping.load() || epochAbort.load()) break;
+                        SleepCancelableMs(250 * (attempt + 1), stopRequested, globalStopping);
+                        continue;
+                    }
+                    if (resp.statusCode == 200 && !resp.body.empty()) {
+                        result.ok = true;
+                        result.data.assign(reinterpret_cast<const uint8_t*>(resp.body.data()),
+                                           reinterpret_cast<const uint8_t*>(resp.body.data()) + resp.body.size());
+                        break;
+                    }
+                    if (resp.statusCode == 404 || resp.statusCode == 410) {
+                        result.missing = true;
+                        break;
+                    }
+                    if (resp.statusCode == 403) {
+                        if (tryRefreshToken(true, usedQuery)) continue;
+                        result.missing = true;
+                        break;
+                    }
+                    SleepCancelableMs(250 * (attempt + 1), stopRequested, globalStopping);
+                }
+
+                {
+                    std::lock_guard lock(bufMu);
+                    readyBuf.emplace(seq, std::move(result));
+                }
+                cvReady.notify_all();
+            }
+        };
+
+        int numWorkers = static_cast<int>(std::min<uint64_t>(kBackfillConcurrency, epoch.endSeqExclusive - epoch.startSeq));
+        std::vector<std::thread> workers;
+        workers.reserve(numWorkers);
+        for (int i = 0; i < numWorkers; ++i) workers.emplace_back(workerFn);
+
+        Fmp4Rebaser rebaser;
+        rebaser.LoadInitSegment(epoch.initBytes.data(), epoch.initBytes.size());
+
+        uint32_t videoTimescale = 0;
+        if (auto tsIt = epoch.initInfo.trackTimescales.find(epoch.initInfo.videoTrackId);
+            tsIt != epoch.initInfo.trackTimescales.end()) {
+            videoTimescale = tsIt->second;
+        }
+
+        std::ofstream out;
+        std::filesystem::path chunkPath;
+        int64_t chunkStartUnix = 0;
+        uint64_t chunkBytes = 0;
+        double chunkMediaSec = 0.0;
+        bool waitingKeyframe = true;
+        bool hasPrevTfdt = false;
+        uint64_t prevTfdt = 0;
+        uint64_t writtenInChunk = 0;
+
+        auto closeChunk = [&]() {
+            if (!out.is_open()) return;
+            out.flush();
+            out.close();
+            if (writtenInChunk == 0) {
+                std::error_code ec;
+                std::filesystem::remove(chunkPath, ec);
+            } else if (ctx.onBackfillClosed) {
+                ctx.onBackfillClosed(chunkPath, chunkBytes, chunkStartUnix, chunkMediaSec);
+            }
+            chunkPath.clear();
+            chunkBytes = 0;
+            chunkMediaSec = 0.0;
+            writtenInChunk = 0;
+        };
+
+        auto openChunk = [&](uint64_t seq) -> bool {
+            closeChunk();
+            double deltaSec = (epoch.anchorSeq >= seq)
+                ? static_cast<double>(epoch.anchorSeq - seq) * epoch.targetDurationSec
+                : 0.0;
+            chunkStartUnix = epoch.anchorWallUnix - static_cast<int64_t>(std::llround(deltaSec));
+            chunkPath = ctx.openBackfill(chunkStartUnix);
+            if (!chunkPath.parent_path().empty()) {
+                std::filesystem::create_directories(chunkPath.parent_path());
+            }
+            out.open(chunkPath, std::ios::binary | std::ios::trunc);
+            if (!out.is_open()) return false;
+            rebaser.Reset();
+            out.write(reinterpret_cast<const char*>(epoch.initBytes.data()),
+                      static_cast<std::streamsize>(epoch.initBytes.size()));
+            if (!out.good()) return false;
+            chunkBytes = epoch.initBytes.size();
+            chunkMediaSec = 0.0;
+            writtenInChunk = 0;
+            return true;
+        };
+
+        while (nextWriteSeq < epoch.endSeqExclusive && !stopRequested.load() && !globalStopping.load()) {
+            FetchedSeg seg;
+            uint64_t seq = 0;
+            {
+                std::unique_lock lock(bufMu);
+                auto readyPred = [&]() {
+                    return stopRequested.load() || globalStopping.load() || readyBuf.contains(nextWriteSeq);
+                };
+                while (!cvReady.wait_for(lock, std::chrono::milliseconds(100), readyPred)) {}
+                if (stopRequested.load() || globalStopping.load()) break;
+                seq = nextWriteSeq;
+                auto it = readyBuf.find(seq);
+                seg = std::move(it->second);
+                readyBuf.erase(it);
+                ++nextWriteSeq;
+            }
+            cvSpace.notify_all();
+
+            if (!seg.ok || seg.data.empty()) {
+                closeChunk();
+                waitingKeyframe = true;
+                hasPrevTfdt = false;
+                continue;
+            }
+
+            auto info = InspectFmp4Segment(seg.data.data(), seg.data.size(), epoch.initInfo.videoTrackId);
+            if (!info.valid) {
+                closeChunk();
+                waitingKeyframe = true;
+                hasPrevTfdt = false;
+                continue;
+            }
+
+            // Strictly prevent any overlap with the live recording start.
+            if (epoch.hasCeilingTfdt && info.hasVideoTfdt && info.videoTfdt >= epoch.ceilingVideoTfdt) {
+                epochAbort.store(true);
+                cvSpace.notify_all();
+                break;
+            }
+
+            // Detect discontinuity or non-monotonic timestamps.
+            if (hasPrevTfdt && info.hasVideoTfdt) {
+                if (info.videoTfdt <= prevTfdt) {
+                    closeChunk();
+                    waitingKeyframe = true;
+                    hasPrevTfdt = false;
+                } else if (videoTimescale > 0) {
+                    double jumpSec = static_cast<double>(info.videoTfdt - prevTfdt) / static_cast<double>(videoTimescale);
+                    if (jumpSec > 15.0) {
+                        closeChunk();
+                        waitingKeyframe = true;
+                        hasPrevTfdt = false;
+                    }
+                }
+            }
+
+            if (waitingKeyframe) {
+                if (info.hasKeyframeFlag && !info.startsWithVideoKeyframe) {
+                    continue;
+                }
+                waitingKeyframe = false;
+            }
+
+            bool wantCut = false;
+            if (ctx.cfg.cutMode == 1 && ctx.cfg.cutAmount > 0 &&
+                chunkMediaSec >= static_cast<double>(ctx.cfg.cutAmount) * 60.0) {
+                wantCut = true;
+            } else if (ctx.cfg.cutMode == 2 && ctx.cfg.cutAmount > 0 &&
+                       chunkBytes >= static_cast<uint64_t>(ctx.cfg.cutAmount) * 1024ULL * 1024ULL) {
+                wantCut = true;
+            }
+
+            if (out.is_open() && wantCut && (!info.hasKeyframeFlag || info.startsWithVideoKeyframe)) {
+                closeChunk();
+            }
+
+            if (!out.is_open()) {
+                if (!openChunk(seq)) {
+                    epochAbort.store(true);
+                    cvSpace.notify_all();
+                    break;
+                }
+            }
+
+            auto processed = rebaser.ProcessSegment(seg.data.data(), seg.data.size());
+            out.write(reinterpret_cast<const char*>(processed.data()), static_cast<std::streamsize>(processed.size()));
+            if (!out.good()) {
+                epochAbort.store(true);
+                cvSpace.notify_all();
+                break;
+            }
+
+            chunkBytes += processed.size();
+            chunkMediaSec += epoch.targetDurationSec;
+            ++writtenInChunk;
+            if ((writtenInChunk & 7) == 0) out.flush();
+
+            if (info.hasVideoTfdt) {
+                prevTfdt = info.videoTfdt;
+                hasPrevTfdt = true;
+            }
+
+            stats.downloadedSegments += 1;
+            stats.recoveredSeconds += epoch.targetDurationSec;
+            stats.writtenBytes += processed.size();
+            emitProgress(false);
+        }
+
+        epochAbort.store(true);
+        cvSpace.notify_all();
+        cvReady.notify_all();
+        for (auto& w : workers) {
+            if (w.joinable()) w.join();
+        }
+        closeChunk();
+    }
+}
+
+} // namespace
+
 HlsStreamRecorder::HlsStreamRecorder(HlsRecordConfig config,
                                      OpenSegmentFn openNext,
                                      ClosedSegmentFn onClosed,
                                      OnValidStreamFn onValidStream,
-                                     OnProgressFn onProgress)
+                                     OnProgressFn onProgress,
+                                     OpenBackfillFn openBackfill,
+                                     ClosedBackfillFn onBackfillClosed,
+                                     OnBackfillProgressFn onBackfillProgress,
+                                     RefreshUrlFn refreshUrl)
     : config_(std::move(config)),
       openNext_(std::move(openNext)),
       onClosed_(std::move(onClosed)),
       onValidStream_(std::move(onValidStream)),
-      onProgress_(std::move(onProgress)) {}
+      onProgress_(std::move(onProgress)),
+      openBackfill_(std::move(openBackfill)),
+      onBackfillClosed_(std::move(onBackfillClosed)),
+      onBackfillProgress_(std::move(onBackfillProgress)),
+      refreshUrl_(std::move(refreshUrl)) {}
 
 void HlsStreamRecorder::RequestSplitOnNextKeyframe() {
     splitRequested_.store(true);
@@ -694,6 +1693,14 @@ bool HlsStreamRecorder::Run(const std::atomic<bool>& stopRequested, const std::a
     auto lastNewSegTime = std::chrono::steady_clock::now();
     int consecutivePollErrors = 0;
     bool abortStream = false;
+    bool backfillStarted = false;
+    std::thread backfillThread;
+    struct BackfillJoinGuard {
+        std::thread& th;
+        ~BackfillJoinGuard() {
+            if (th.joinable()) th.join();
+        }
+    } backfillJoinGuard{backfillThread};
 
     while (!stopRequested.load() && !globalStopping.load() && !abortStream) {
         auto pollStart = std::chrono::steady_clock::now();
@@ -803,6 +1810,35 @@ bool HlsStreamRecorder::Run(const std::atomic<bool>& stopRequested, const std::a
             if (!validCallbackFired) {
                 validCallbackFired = true;
                 if (onValidStream_) onValidStream_(pl.isFmp4);
+            }
+            if (!backfillStarted && config_.enableBackfill && !config_.rawMode && pl.isFmp4 && openBackfill_) {
+                backfillStarted = true;
+                auto segRefOpt = ParseNumericM4sSegment(seg.uri);
+                if (segRefOpt) {
+                    auto liveInitInfo = InspectFmp4Init(currentInitBytes.data(), currentInitBytes.size());
+                    auto firstLiveInfo = InspectFmp4Segment(rawPtr, rawLen, liveInitInfo.videoTrackId);
+                    BackfillContext bctx;
+                    bctx.cfg = config_;
+                    bctx.effectivePlaylistUrl = effectivePlaylistUrl;
+                    bctx.liveInitKey = currentInitKey;
+                    bctx.liveInitUri = pl.initUri;
+                    bctx.liveInitBytes = currentInitBytes;
+                    bctx.liveInitInfo = std::move(liveInitInfo);
+                    bctx.liveSegRef = std::move(*segRefOpt);
+                    bctx.hasLiveVideoTfdt = firstLiveInfo.hasVideoTfdt;
+                    bctx.liveVideoTfdt = firstLiveInfo.videoTfdt;
+                    bctx.targetDurationSec = seg.durationSec > 0.1 ? seg.durationSec : pl.targetDurationSec;
+                    bctx.liveAnchorWallUnix = UnixNowSeconds();
+                    bctx.openBackfill = openBackfill_;
+                    bctx.onBackfillClosed = onBackfillClosed_;
+                    bctx.onBackfillProgress = onBackfillProgress_;
+                    bctx.refreshUrl = refreshUrl_;
+                    backfillThread = std::thread([bctx = std::move(bctx), &stopRequested, &globalStopping]() mutable {
+                        try {
+                            RunFmp4BackfillWorker(std::move(bctx), stopRequested, globalStopping);
+                        } catch (...) {}
+                    });
+                }
             }
             if (onProgress_) {
                 onProgress_(static_cast<uint64_t>(writeLen), totalMediaSec);

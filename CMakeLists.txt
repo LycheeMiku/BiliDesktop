@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(BiliDesktop VERSION 1.0.3 LANGUAGES C CXX)
+project(BiliDesktop VERSION 1.0.4 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -49,6 +49,7 @@ add_library(bili_core STATIC
     src/core/live_hls.cpp
     src/core/live_danmaku.cpp
     src/core/live_merge.cpp
+    src/core/live_replay.cpp
     src/core/live_engine.cpp
     src/core/update_checker.cpp
 )
@@ -101,6 +102,7 @@ add_executable(BiliDesktop WIN32
     src/ui/qr_window.cpp
     src/ui/cookie_login_window.cpp
     src/ui/live_events_window.cpp
+    src/ui/live_replay_window.cpp
     src/ui/update_window.cpp
     src/ui/main_window.cpp
     res/BiliDesktop.rc

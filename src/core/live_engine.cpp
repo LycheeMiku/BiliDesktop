@@ -52,13 +52,48 @@ std::vector<std::string> OrderLiveUrls(const std::vector<std::string>& rawUrls) 
     return primary;
 }
 
-int FormatRank(LiveStreamFormat fmt) {
-    switch (fmt) {
-        case LiveStreamFormat::Flv: return 0;
-        case LiveStreamFormat::HlsFmp4: return 1;
-        case LiveStreamFormat::HlsTs: return 2;
+int FormatRank(LiveStreamFormat fmt, bool preferHlsFmp4 = false) {
+    if (preferHlsFmp4) {
+        switch (fmt) {
+            case LiveStreamFormat::HlsFmp4: return 0;
+            case LiveStreamFormat::Flv: return 1;
+            case LiveStreamFormat::HlsTs: return 2;
+        }
+    } else {
+        switch (fmt) {
+            case LiveStreamFormat::Flv: return 0;
+            case LiveStreamFormat::HlsFmp4: return 1;
+            case LiveStreamFormat::HlsTs: return 2;
+        }
     }
     return 9;
+}
+
+LiveBackfillStrategy ParseBackfillStrategy(const nlohmann::json& v) {
+    if (v.is_number_integer()) {
+        int n = v.get<int>();
+        if (n == 0) return LiveBackfillStrategy::Disabled;
+        if (n == 2) return LiveBackfillStrategy::AllowDowngrade;
+        return LiveBackfillStrategy::QualityFirst;
+    }
+    if (v.is_string()) {
+        auto s = v.get<std::string>();
+        if (EqualsIgnoreCaseAscii(s, "Disabled")) return LiveBackfillStrategy::Disabled;
+        if (EqualsIgnoreCaseAscii(s, "AllowDowngrade")) return LiveBackfillStrategy::AllowDowngrade;
+        if (EqualsIgnoreCaseAscii(s, "QualityFirst")) return LiveBackfillStrategy::QualityFirst;
+    }
+    return LiveBackfillStrategy::QualityFirst;
+}
+
+std::string FormatShortDuration(double seconds) {
+    int64_t total = std::max<int64_t>(0, std::llround(seconds));
+    if (total < 60) return std::to_string(total) + "s";
+    int64_t h = total / 3600;
+    int64_t m = (total % 3600) / 60;
+    int64_t s = total % 60;
+    if (h > 0) return std::to_string(h) + "h" + std::to_string(m) + "m";
+    if (s == 0) return std::to_string(m) + "m";
+    return std::to_string(m) + "m" + std::to_string(s) + "s";
 }
 
 std::string BuildPlainQuery(const std::map<std::string, std::string>& params) {
@@ -103,6 +138,36 @@ std::filesystem::path MakeRecordingPath(const std::filesystem::path& baseDir, in
     return path;
 }
 
+std::filesystem::path MakeBackfillRecordingPath(const std::filesystem::path& baseDir, int roomId, const std::string& name, const std::string& title, int64_t chunkStartUnix) {
+    auto roomFolder = baseDir / PathFromUtf8(std::to_string(roomId) + "-" + DownloadNaming::SafeComponent(name.empty() ? "room" : name));
+    std::filesystem::create_directories(roomFolder);
+    int64_t ts = chunkStartUnix > 0 ? chunkStartUnix : UnixNowSeconds();
+    std::string stamp = FormatLocalTime(ts, "%Y%m%d-%H%M%S");
+    std::string stem = "录制-" + std::to_string(roomId) + "-" + stamp + "-" + DownloadNaming::SafeComponent(title.empty() ? "live" : title) + "-补录";
+    auto path = roomFolder / PathFromUtf8(stem + ".mp4");
+    for (int n = 1; std::filesystem::exists(path); ++n) {
+        path = roomFolder / PathFromUtf8(stem + "-" + std::to_string(n) + ".mp4");
+    }
+    return path;
+}
+
+std::filesystem::path MakeCloudRecordingPathNoExt(const std::filesystem::path& baseDir, int roomId, const std::string& name, const std::string& title, int64_t chunkStartUnix, const std::string& suffix) {
+    auto roomFolder = baseDir / PathFromUtf8(std::to_string(roomId) + "-" + DownloadNaming::SafeComponent(name.empty() ? "room" : name));
+    std::filesystem::create_directories(roomFolder);
+    int64_t ts = chunkStartUnix > 0 ? chunkStartUnix : UnixNowSeconds();
+    std::string stamp = FormatLocalTime(ts, "%Y%m%d-%H%M%S");
+    std::string stem = "录制-" + std::to_string(roomId) + "-" + stamp + "-" + DownloadNaming::SafeComponent(title.empty() ? "live" : title) + "-" + suffix;
+    auto base = roomFolder / PathFromUtf8(stem);
+    auto existsAnyExt = [](const std::filesystem::path& noExt) {
+        return std::filesystem::exists(PathFromUtf8(PathToUtf8(noExt) + ".mp4")) ||
+               std::filesystem::exists(PathFromUtf8(PathToUtf8(noExt) + ".ts"));
+    };
+    for (int n = 1; existsAnyExt(base); ++n) {
+        base = roomFolder / PathFromUtf8(stem + "-" + std::to_string(n));
+    }
+    return base;
+}
+
 } // namespace
 
 LiveEngine::LiveEngine(std::string cookie, std::optional<std::filesystem::path> stateDirectory, int mergeDelaySeconds)
@@ -145,6 +210,10 @@ LiveEngine::LiveEngine(std::string cookie, std::optional<std::filesystem::path> 
                 if (o.contains("CutOnTitle") && o["CutOnTitle"].is_boolean()) options_.cutOnTitle = o["CutOnTitle"].get<bool>();
                 if (o.contains("Danmaku") && o["Danmaku"].is_boolean()) options_.danmaku = o["Danmaku"].get<bool>();
                 if (o.contains("SaveCover") && o["SaveCover"].is_boolean()) options_.saveCover = o["SaveCover"].get<bool>();
+                if (o.contains("Backfill")) options_.backfill = ParseBackfillStrategy(o["Backfill"]);
+                if (o.contains("CloudReplayBackfill") && o["CloudReplayBackfill"].is_boolean()) {
+                    options_.cloudReplayBackfill = o["CloudReplayBackfill"].get<bool>();
+                }
             }
         } else {
             auto videos = MyVideosDir();
@@ -187,6 +256,9 @@ LiveEngine::~LiveEngine() {
     for (auto& r : roomsCopy) {
         if (r->danmaku) r->danmaku->Stop();
         if (r->recordThread.joinable()) r->recordThread.join();
+        r->cloudBackfillCancel.store(true);
+        std::lock_guard cl(r->cloudThreadMu);
+        if (r->cloudBackfillThread.joinable()) r->cloudBackfillThread.join();
     }
     if (lockFile_ != INVALID_HANDLE_VALUE) {
         CloseHandle(lockFile_);
@@ -248,6 +320,8 @@ void LiveEngine::SaveSettingsLocked() {
             {"CutOnTitle", options_.cutOnTitle},
             {"Danmaku", options_.danmaku},
             {"SaveCover", options_.saveCover},
+            {"Backfill", static_cast<int>(options_.backfill)},
+            {"CloudReplayBackfill", options_.cloudReplayBackfill},
         }},
     };
     WriteAllTextAtomic(settingsPath_, root.dump());
@@ -425,11 +499,24 @@ std::string LiveEngine::FormatStreamFormatLabel(LiveStreamFormat format) {
     return "";
 }
 
-std::vector<LiveStreamChoice> LiveEngine::ParsePlayInfoStreams(const std::string& jsonBody) {
+std::vector<LiveStreamChoice> LiveEngine::ParsePlayInfoStreams(const std::string& jsonBody, LivePlayInfoMeta* outMeta) {
     std::vector<LiveStreamChoice> out;
     auto root = nlohmann::json::parse(jsonBody);
     if (root.value("code", -1) != 0) return out;
     const auto& data = root.at("data");
+    if (outMeta) {
+        outMeta->liveTimeUnix = data.value("live_time", int64_t(0));
+        outMeta->uid = data.value("uid", int64_t(0));
+        outMeta->supportsTimeshift = false;
+        if (data.contains("all_special_types") && data["all_special_types"].is_array()) {
+            for (const auto& t : data["all_special_types"]) {
+                if (t.is_number_integer() && t.get<int>() == 19) {
+                    outMeta->supportsTimeshift = true;
+                    break;
+                }
+            }
+        }
+    }
     if (!data.contains("playurl_info") || !data["playurl_info"].is_object()) return out;
     const auto& playurl = data["playurl_info"]["playurl"];
     if (!playurl.is_object() || !playurl.contains("stream") || !playurl["stream"].is_array()) return out;
@@ -551,7 +638,11 @@ std::vector<int> LiveEngine::PlanTargetQns(const std::vector<LiveStreamChoice>& 
     return out;
 }
 
-std::vector<LiveStreamCandidate> LiveEngine::SelectStreamCandidates(const std::vector<LiveStreamChoice>& available, const std::string& priority, bool allowFallback) {
+std::vector<LiveStreamCandidate> LiveEngine::SelectStreamCandidates(
+    const std::vector<LiveStreamChoice>& available,
+    const std::string& priority,
+    bool allowFallback,
+    LiveBackfillStrategy backfillStrategy) {
     auto prefs = ParseQualityPriority(priority);
     std::vector<LiveStreamCandidate> result;
     std::set<std::string> seen;
@@ -564,13 +655,41 @@ std::vector<LiveStreamCandidate> LiveEngine::SelectStreamCandidates(const std::v
         }
     };
 
-    for (const auto& [prefCodec, prefQn] : prefs) {
-        for (int rank = 0; rank <= 2; ++rank) {
+    const bool preferFmp4 = (backfillStrategy == LiveBackfillStrategy::QualityFirst ||
+                             backfillStrategy == LiveBackfillStrategy::AllowDowngrade);
+
+    if (backfillStrategy == LiveBackfillStrategy::AllowDowngrade) {
+        // First pass: pick highest-priority HLS-fMP4 stream even if a higher quality exists only as FLV/TS.
+        for (const auto& [prefCodec, prefQn] : prefs) {
             for (const auto& ch : available) {
-                if (ch.urls.empty() || FormatRank(ch.format) != rank) continue;
+                if (ch.urls.empty() || ch.format != LiveStreamFormat::HlsFmp4) continue;
                 bool codecMatch = prefCodec.empty() || EqualsIgnoreCaseAscii(ch.codec, prefCodec);
                 if (codecMatch && ch.qn == prefQn) {
                     appendFromChoice(ch);
+                }
+            }
+        }
+        // Second pass: remaining FLV and HLS-TS streams as fallback.
+        for (const auto& [prefCodec, prefQn] : prefs) {
+            for (int rank = 1; rank <= 2; ++rank) {
+                for (const auto& ch : available) {
+                    if (ch.urls.empty() || FormatRank(ch.format, true) != rank) continue;
+                    bool codecMatch = prefCodec.empty() || EqualsIgnoreCaseAscii(ch.codec, prefCodec);
+                    if (codecMatch && ch.qn == prefQn) {
+                        appendFromChoice(ch);
+                    }
+                }
+            }
+        }
+    } else {
+        for (const auto& [prefCodec, prefQn] : prefs) {
+            for (int rank = 0; rank <= 2; ++rank) {
+                for (const auto& ch : available) {
+                    if (ch.urls.empty() || FormatRank(ch.format, preferFmp4) != rank) continue;
+                    bool codecMatch = prefCodec.empty() || EqualsIgnoreCaseAscii(ch.codec, prefCodec);
+                    if (codecMatch && ch.qn == prefQn) {
+                        appendFromChoice(ch);
+                    }
                 }
             }
         }
@@ -599,9 +718,14 @@ std::vector<LiveStreamCandidate> LiveEngine::SelectStreamCandidates(const std::v
                 if (!ch.urls.empty()) fallback.push_back(&ch);
             }
         }
-        std::stable_sort(fallback.begin(), fallback.end(), [](const LiveStreamChoice* a, const LiveStreamChoice* b) {
+        std::stable_sort(fallback.begin(), fallback.end(), [backfillStrategy, preferFmp4](const LiveStreamChoice* a, const LiveStreamChoice* b) {
+            if (backfillStrategy == LiveBackfillStrategy::AllowDowngrade) {
+                bool af = (a->format == LiveStreamFormat::HlsFmp4);
+                bool bf = (b->format == LiveStreamFormat::HlsFmp4);
+                if (af != bf) return af;
+            }
             if (a->qn != b->qn) return a->qn > b->qn;
-            return FormatRank(a->format) < FormatRank(b->format);
+            return FormatRank(a->format, preferFmp4) < FormatRank(b->format, preferFmp4);
         });
         for (const auto* ch : fallback) appendFromChoice(*ch);
     }
@@ -634,19 +758,29 @@ std::vector<LiveRoomState> LiveEngine::Rooms() const {
         st.id = r->id;
         st.roomId = r->roomId;
         st.shortId = r->shortId;
+        st.anchorUid = r->anchorUid;
         st.name = r->name;
         st.title = r->title;
         st.coverUrl = r->coverUrl;
         st.streaming = r->streaming;
         st.recording = r->recording.load();
         st.autoRecord = r->autoRecord;
-        if (st.recording) {
+        {
             std::lock_guard ml(r->metricsMu);
-            if (r->networkMibps && (nowMs - r->networkTimeMs) <= 6000) st.networkMibps = r->networkMibps;
-            if (r->durationRatio && (nowMs - r->ratioTimeMs) <= 10000) st.durationRatio = r->durationRatio;
-            st.recordingQn = r->recordingQn;
-            st.recordingCodec = r->recordingCodec;
-            st.recordingFormat = r->recordingFormat;
+            st.cloudBackfilling = r->cloudBackfilling;
+            st.cloudBackfillStatus = r->cloudBackfillStatus;
+            if (st.recording) {
+                if (r->networkMibps && (nowMs - r->networkTimeMs) <= 6000) st.networkMibps = r->networkMibps;
+                if (r->durationRatio && (nowMs - r->ratioTimeMs) <= 10000) st.durationRatio = r->durationRatio;
+                st.recordingQn = r->recordingQn;
+                st.recordingCodec = r->recordingCodec;
+                st.recordingFormat = r->recordingFormat;
+                st.liveStartTimeUnix = r->liveStartTimeUnix;
+                st.backfilling = r->backfilling;
+                st.backfillMode = r->backfillMode;
+                st.backfillRecoveredSec = r->backfillRecoveredSec;
+                st.backfillTotalEstSec = r->backfillTotalEstSec;
+            }
         }
         out.push_back(std::move(st));
     }
@@ -710,6 +844,7 @@ void LiveEngine::FetchRoomInfo(const std::shared_ptr<RoomEntry>& room) {
     std::lock_guard lock(mu_);
     room->roomId = realId;
     room->shortId = shortId;
+    if (uid > 0) room->anchorUid = uid;
     room->name = uname;
     room->title = title;
     room->coverUrl = cover;
@@ -804,7 +939,7 @@ std::optional<std::string> LiveEngine::GetWbiKey(const std::string& cookie, cons
     }
 }
 
-std::vector<LiveStreamChoice> LiveEngine::QueryPlayInfo(int roomId, int qn, const std::string& cookie, const std::string& ua) {
+std::vector<LiveStreamChoice> LiveEngine::QueryPlayInfo(int roomId, int qn, const std::string& cookie, const std::string& ua, LivePlayInfoMeta* outMeta) {
     std::map<std::string, std::string> params = {
         {"room_id", std::to_string(roomId)},
         {"no_playurl", "0"},
@@ -836,10 +971,10 @@ std::vector<LiveStreamChoice> LiveEngine::QueryPlayInfo(int roomId, int qn, cons
     req.receiveTimeoutMs = 20000;
     auto resp = HttpClient::Send(req);
     if (resp.statusCode != 200) return {};
-    return ParsePlayInfoStreams(resp.body);
+    return ParsePlayInfoStreams(resp.body, outMeta);
 }
 
-std::vector<LiveStreamCandidate> LiveEngine::FetchStreamCandidates(int roomId) {
+std::vector<LiveStreamCandidate> LiveEngine::FetchStreamCandidates(int roomId, LiveBackfillStrategy backfillStrategy, LivePlayInfoMeta* outMeta) {
     std::string cookie;
     std::string priority;
     std::string ua;
@@ -854,6 +989,7 @@ std::vector<LiveStreamCandidate> LiveEngine::FetchStreamCandidates(int roomId) {
     std::set<int> triedQns;
     std::set<std::string> fetchedMasters;
     std::vector<LiveStreamChoice> collected;
+    LivePlayInfoMeta localMeta;
 
     auto appendChoices = [&](std::vector<LiveStreamChoice>&& items) {
         for (auto& s : items) collected.push_back(std::move(s));
@@ -864,6 +1000,18 @@ std::vector<LiveStreamCandidate> LiveEngine::FetchStreamCandidates(int roomId) {
             if (prefQn != tqn) continue;
             for (const auto& ch : collected) {
                 if (ch.urls.empty() || ch.qn != tqn) continue;
+                bool codecMatch = prefCodec.empty() || EqualsIgnoreCaseAscii(ch.codec, prefCodec);
+                if (codecMatch) return true;
+            }
+        }
+        return false;
+    };
+
+    auto hasDeliveredFmp4ForQn = [&](int tqn) {
+        for (const auto& [prefCodec, prefQn] : prefs) {
+            if (prefQn != tqn) continue;
+            for (const auto& ch : collected) {
+                if (ch.urls.empty() || ch.qn != tqn || ch.format != LiveStreamFormat::HlsFmp4) continue;
                 bool codecMatch = prefCodec.empty() || EqualsIgnoreCaseAscii(ch.codec, prefCodec);
                 if (codecMatch) return true;
             }
@@ -901,7 +1049,7 @@ std::vector<LiveStreamCandidate> LiveEngine::FetchStreamCandidates(int roomId) {
     int probeQn = (prefs[0].second >= 10000) ? 10000 : prefs[0].second;
     triedQns.insert(probeQn);
     try {
-        appendChoices(QueryPlayInfo(roomId, probeQn, effCookie, ua));
+        appendChoices(QueryPlayInfo(roomId, probeQn, effCookie, ua, &localMeta));
     } catch (...) {}
 
     // Phase 2: Explicitly negotiate highest supported target qn in user priority order.
@@ -913,25 +1061,39 @@ std::vector<LiveStreamCandidate> LiveEngine::FetchStreamCandidates(int roomId) {
         }
     }
 
+    const bool wantFmp4 = (backfillStrategy != LiveBackfillStrategy::Disabled);
     int queriesUsed = 1;
     for (int tqn : targetQns) {
         if (!hasDeliveredQn(tqn) && triedQns.insert(tqn).second && queriesUsed < 4) {
             ++queriesUsed;
             try {
-                appendChoices(QueryPlayInfo(roomId, tqn, effCookie, ua));
+                LivePlayInfoMeta nextMeta;
+                appendChoices(QueryPlayInfo(roomId, tqn, effCookie, ua, &nextMeta));
+                if (localMeta.liveTimeUnix <= 0 && nextMeta.liveTimeUnix > 0) localMeta.liveTimeUnix = nextMeta.liveTimeUnix;
+                if (localMeta.uid <= 0 && nextMeta.uid > 0) localMeta.uid = nextMeta.uid;
+                if (nextMeta.supportsTimeshift) localMeta.supportsTimeshift = true;
             } catch (...) {}
         }
-        if (hasDeliveredQn(tqn)) break;
 
-        fetchPendingMasters();
-        if (hasDeliveredQn(tqn)) break;
+        if (wantFmp4 && !hasDeliveredFmp4ForQn(tqn)) {
+            fetchPendingMasters();
+        } else if (!hasDeliveredQn(tqn)) {
+            fetchPendingMasters();
+        }
+
+        if (backfillStrategy == LiveBackfillStrategy::AllowDowngrade) {
+            if (hasDeliveredFmp4ForQn(tqn)) break;
+        } else if (hasDeliveredQn(tqn)) {
+            break;
+        }
     }
 
-    return SelectStreamCandidates(collected, priority, true);
+    if (outMeta) *outMeta = localMeta;
+    return SelectStreamCandidates(collected, priority, true, backfillStrategy);
 }
 
 std::vector<std::string> LiveEngine::FetchStreamUrls(int roomId) {
-    auto cands = FetchStreamCandidates(roomId);
+    auto cands = FetchStreamCandidates(roomId, LiveBackfillStrategy::Disabled, nullptr);
     std::vector<std::string> out;
     out.reserve(cands.size());
     for (auto& c : cands) out.push_back(std::move(c.url));
@@ -990,6 +1152,9 @@ void LiveEngine::RemoveRoom(const std::string& id) {
     }
     if (room->danmaku) room->danmaku->Stop();
     if (room->recordThread.joinable()) room->recordThread.join();
+    room->cloudBackfillCancel.store(true);
+    std::lock_guard cl(room->cloudThreadMu);
+    if (room->cloudBackfillThread.joinable()) room->cloudBackfillThread.join();
 }
 
 void LiveEngine::ToggleAuto(const std::string& id) {
@@ -1057,7 +1222,10 @@ void LiveEngine::StopAll() {
         std::lock_guard lock(mu_);
         copy = rooms_;
     }
-    for (auto& r : copy) r->stopRequested.store(true);
+    for (auto& r : copy) {
+        r->stopRequested.store(true);
+        r->cloudBackfillCancel.store(true);
+    }
 }
 
 void LiveEngine::SetDirectory(const std::string& path) {
@@ -1101,7 +1269,8 @@ void LiveEngine::RecordWorker(const std::shared_ptr<RoomEntry>& room) {
         opts = options_;
     }
 
-    AppendEvent({"started", sessionId, roomId, UnixNowSeconds(), std::nullopt});
+    int64_t sessionStartUnix = UnixNowSeconds();
+    AppendEvent({"started", sessionId, roomId, sessionStartUnix, std::nullopt});
 
     // Optional danmaku & title-change watcher
     std::unique_ptr<LiveDanmakuClient> dmClient;
@@ -1128,9 +1297,49 @@ void LiveEngine::RecordWorker(const std::shared_ptr<RoomEntry>& room) {
         room->recordingFormat = FormatStreamFormatLabel(fmt);
     };
 
+    const LiveBackfillStrategy effectiveBackfill =
+        (opts.mode == LiveRecordMode::Standard) ? opts.backfill : LiveBackfillStrategy::Disabled;
+
     bool anyDataRecorded = false;
+    bool backfillAttempted = false;
+    bool recordedBackfillCapable = false;
+    std::atomic<int64_t> earliestCoveredUnix{0};
+    auto noteCoveredUnix = [&](int64_t ts) {
+        if (ts <= 0) return;
+        int64_t cur = earliestCoveredUnix.load();
+        while ((cur == 0 || ts < cur) && !earliestCoveredUnix.compare_exchange_weak(cur, ts)) {}
+    };
+    int64_t activeAnchorUid = 0;
+    LivePlayInfoMeta playMeta;
     try {
-        auto candidates = FetchStreamCandidates(roomId);
+        auto candidates = FetchStreamCandidates(roomId, effectiveBackfill, &playMeta);
+        int64_t prevLiveTime = 0;
+        int64_t prevEndUnix = 0;
+        {
+            std::lock_guard lock(mu_);
+            prevLiveTime = room->lastRecordedLiveTimeUnix;
+            prevEndUnix = room->lastSessionEndUnix;
+            if (playMeta.uid > 0) room->anchorUid = playMeta.uid;
+            activeAnchorUid = room->anchorUid;
+        }
+        if (playMeta.liveTimeUnix > 0 && playMeta.liveTimeUnix != room->lastCloudBackfillLiveTimeUnix) {
+            std::lock_guard ml(room->metricsMu);
+            if (!room->cloudBackfilling) room->cloudBackfillStatus.clear();
+        }
+        bool skipBackfillForReconnect = false;
+        int64_t backfillStartUnix = playMeta.liveTimeUnix;
+        if (playMeta.liveTimeUnix > 0 && prevLiveTime == playMeta.liveTimeUnix && prevEndUnix > 0) {
+            int64_t gapSec = sessionStartUnix - prevEndUnix;
+            if (gapSec < 20) {
+                skipBackfillForReconnect = true;
+            } else {
+                backfillStartUnix = prevEndUnix + 15;
+            }
+        }
+        {
+            std::lock_guard ml(room->metricsMu);
+            room->liveStartTimeUnix = playMeta.liveTimeUnix;
+        }
         std::string effCookie = EffectiveCookie(cookie);
         if (candidates.empty()) {
             SetError("没有匹配的直播画质，请调整画质优先级。", roomId);
@@ -1207,6 +1416,7 @@ void LiveEngine::RecordWorker(const std::shared_ptr<RoomEntry>& room) {
                                     return false;
                                 }
                                 if (flv.HasValidHeader()) {
+                                    if (!anyDataRecorded) noteCoveredUnix(UnixNowSeconds());
                                     anyDataRecorded = true;
                                     ClearRoomError(roomId);
                                     if (!metaSet) {
@@ -1261,6 +1471,7 @@ void LiveEngine::RecordWorker(const std::shared_ptr<RoomEntry>& room) {
                                     rawOut.write(reinterpret_cast<const char*>(headBuf.data()), static_cast<std::streamsize>(headBuf.size()));
                                     rawBytes += headBuf.size();
                                     headBuf.clear();
+                                    if (!anyDataRecorded) noteCoveredUnix(UnixNowSeconds());
                                     anyDataRecorded = true;
                                     ClearRoomError(roomId);
                                     setActiveStreamMeta(cand.qn, cand.codec, LiveStreamFormat::Flv);
@@ -1299,13 +1510,102 @@ void LiveEngine::RecordWorker(const std::shared_ptr<RoomEntry>& room) {
                         hcfg.cutMode = static_cast<int>(opts.cut);
                         hcfg.cutAmount = opts.cutAmount;
                         hcfg.expectFmp4 = (cand.format == LiveStreamFormat::HlsFmp4);
+                        const bool useBackfill = (cand.format == LiveStreamFormat::HlsFmp4 &&
+                                                  effectiveBackfill != LiveBackfillStrategy::Disabled &&
+                                                  !skipBackfillForReconnect);
+                        hcfg.enableBackfill = useBackfill;
+                        hcfg.liveStartTimeUnix = backfillStartUnix;
+                        hcfg.hintServerTimeshift = playMeta.supportsTimeshift;
+
+                        std::atomic<bool> backfillStartLogged{false};
+                        std::atomic<bool> backfillWasActive{false};
+                        std::mutex bfPathMu;
+                        std::map<std::string, int64_t> bfEvTimes;
+
+                        HlsStreamRecorder::OpenBackfillFn openBackfillFn = nullptr;
+                        HlsStreamRecorder::ClosedBackfillFn closedBackfillFn = nullptr;
+                        HlsStreamRecorder::OnBackfillProgressFn progressBackfillFn = nullptr;
+                        HlsStreamRecorder::RefreshUrlFn refreshUrlFn = nullptr;
+
+                        if (useBackfill) {
+                            backfillAttempted = true;
+                            openBackfillFn = [&](int64_t chunkStartUnix) -> std::filesystem::path {
+                                std::string curTitle;
+                                { std::lock_guard lock(mu_); curTitle = room->title; }
+                                if (!backfillStartLogged.exchange(true)) {
+                                    AppendEvent({"backfill-start", sessionId, roomId, UnixNowSeconds(), std::nullopt});
+                                }
+                                auto p = MakeBackfillRecordingPath(PathFromUtf8(baseDir), roomId, name, curTitle, chunkStartUnix);
+                                int64_t maxAllowed = std::max<int64_t>(0, sessionStartUnix - 1);
+                                int64_t evTime = std::min(chunkStartUnix > 0 ? chunkStartUnix : maxAllowed, maxAllowed);
+                                {
+                                    std::lock_guard bl(bfPathMu);
+                                    bfEvTimes[PathToUtf8(p)] = evTime;
+                                }
+                                AppendEvent({"file-open", sessionId, roomId, evTime, PathToUtf8(p)});
+                                return p;
+                            };
+                            closedBackfillFn = [&](const std::filesystem::path& p, uint64_t bytes, int64_t chunkStartUnix, double) {
+                                int64_t maxAllowed = std::max<int64_t>(0, sessionStartUnix - 1);
+                                int64_t evTime = std::min(chunkStartUnix > 0 ? chunkStartUnix : maxAllowed, maxAllowed);
+                                std::string pStr = PathToUtf8(p);
+                                {
+                                    std::lock_guard bl(bfPathMu);
+                                    auto it = bfEvTimes.find(pStr);
+                                    if (it != bfEvTimes.end()) {
+                                        evTime = it->second;
+                                        bfEvTimes.erase(it);
+                                    }
+                                }
+                                if (bytes > 0) {
+                                    if (chunkStartUnix > 0) noteCoveredUnix(chunkStartUnix);
+                                    AppendEvent({"file", sessionId, roomId, evTime, pStr});
+                                } else {
+                                    AppendEvent({"empty-file", sessionId, roomId, evTime, pStr});
+                                }
+                            };
+                            progressBackfillFn = [&](const HlsBackfillStats& stats) {
+                                {
+                                    std::lock_guard ml(room->metricsMu);
+                                    room->backfilling = stats.active;
+                                    room->backfillMode = stats.serverTimeshift ? "timeshift" : "cdn";
+                                    room->backfillRecoveredSec = stats.recoveredSeconds;
+                                    room->backfillTotalEstSec = stats.estimatedTotalSeconds;
+                                }
+                                if (stats.active) {
+                                    backfillWasActive.store(true);
+                                } else if (backfillWasActive.exchange(false) && stats.recoveredSeconds > 0.0) {
+                                    std::string summary = std::string(stats.serverTimeshift ? "timeshift " : "cdn ") +
+                                                          FormatShortDuration(stats.recoveredSeconds);
+                                    AppendEvent({"backfill-complete", sessionId, roomId, UnixNowSeconds(), summary});
+                                }
+                            };
+                            refreshUrlFn = [this, roomId, effectiveBackfill, cand]() -> std::optional<std::string> {
+                                auto fresh = FetchStreamCandidates(roomId, effectiveBackfill, nullptr);
+                                auto origParsed = HttpClient::ParseUrl(cand.url);
+                                std::string origHost = origParsed ? ToLowerAscii(origParsed->host) : "";
+                                std::optional<std::string> fallbackUrl;
+                                for (const auto& fc : fresh) {
+                                    if (fc.format != LiveStreamFormat::HlsFmp4) continue;
+                                    if (fc.qn != cand.qn || !EqualsIgnoreCaseAscii(fc.codec, cand.codec)) continue;
+                                    auto fp = HttpClient::ParseUrl(fc.url);
+                                    if (fp && !origHost.empty() && ToLowerAscii(fp->host) == origHost) {
+                                        return fc.url;
+                                    }
+                                    if (!fallbackUrl) fallbackUrl = fc.url;
+                                }
+                                return fallbackUrl;
+                            };
+                        }
 
                         HlsStreamRecorder hls(
                             hcfg,
                             openNext,
                             onClosed,
                             [&](bool isFmp4) {
+                                if (!anyDataRecorded) noteCoveredUnix(UnixNowSeconds());
                                 anyDataRecorded = true;
+                                if (isFmp4 && useBackfill) recordedBackfillCapable = true;
                                 ClearRoomError(roomId);
                                 setActiveStreamMeta(cand.qn, cand.codec, isFmp4 ? LiveStreamFormat::HlsFmp4 : LiveStreamFormat::HlsTs);
                             },
@@ -1327,7 +1627,11 @@ void LiveEngine::RecordWorker(const std::shared_ptr<RoomEntry>& room) {
                                     bytesSinceStat = 0;
                                     lastStatTime = now;
                                 }
-                            });
+                            },
+                            std::move(openBackfillFn),
+                            std::move(closedBackfillFn),
+                            std::move(progressBackfillFn),
+                            std::move(refreshUrlFn));
                         {
                             std::lock_guard sl(room->splitMu);
                             room->activeSplitTrigger = [&hls] { hls.RequestSplitOnNextKeyframe(); };
@@ -1352,6 +1656,14 @@ void LiveEngine::RecordWorker(const std::shared_ptr<RoomEntry>& room) {
     }
 
     if (dmClient) dmClient->Stop();
+    if (anyDataRecorded && playMeta.liveTimeUnix > 0) {
+        std::lock_guard lock(mu_);
+        room->lastRecordedLiveTimeUnix = playMeta.liveTimeUnix;
+        room->lastSessionEndUnix = UnixNowSeconds();
+    }
+    if (effectiveBackfill != LiveBackfillStrategy::Disabled && anyDataRecorded && !recordedBackfillCapable && !backfillAttempted) {
+        AppendEvent({"backfill-unavailable", sessionId, roomId, UnixNowSeconds(), "当前录制线路非 HLS-fMP4，已跳过前段回溯"});
+    }
     {
         std::lock_guard ml(room->metricsMu);
         room->networkMibps.reset();
@@ -1359,6 +1671,10 @@ void LiveEngine::RecordWorker(const std::shared_ptr<RoomEntry>& room) {
         room->recordingQn = 0;
         room->recordingCodec.clear();
         room->recordingFormat.clear();
+        room->backfilling = false;
+        room->backfillMode.clear();
+        room->backfillRecoveredSec = 0.0;
+        room->backfillTotalEstSec = 0.0;
     }
     room->recording.store(false);
     AppendEvent({"ended", sessionId, roomId, UnixNowSeconds(), std::nullopt});
@@ -1367,6 +1683,341 @@ void LiveEngine::RecordWorker(const std::shared_ptr<RoomEntry>& room) {
         std::thread([this, sessionId, roomId, room] {
             ScheduleAutoMerge(sessionId, roomId, room, true);
         }).detach();
+    }
+
+    if (!stopping_.load() && anyDataRecorded &&
+        effectiveBackfill != LiveBackfillStrategy::Disabled &&
+        opts.cloudReplayBackfill &&
+        playMeta.liveTimeUnix > 0 &&
+        !LiveReplayClient::ExtractCookieValue(cookie, "SESSDATA").empty()) {
+        int64_t ec = earliestCoveredUnix.load();
+        int64_t uncoveredGap = (ec > playMeta.liveTimeUnix) ? (ec - playMeta.liveTimeUnix) : 0;
+        if (uncoveredGap > 60) {
+            bool queued = false;
+            {
+                std::lock_guard lock(mu_);
+                if (room->lastCloudBackfillLiveTimeUnix != playMeta.liveTimeUnix) {
+                    RoomEntry::PendingCloudBackfill job;
+                    job.sessionId = sessionId;
+                    job.roomId = roomId;
+                    job.anchorUid = activeAnchorUid > 0 ? activeAnchorUid : room->anchorUid;
+                    job.anchorName = name;
+                    job.title = title;
+                    job.liveTimeUnix = playMeta.liveTimeUnix;
+                    job.missingEndUnix = ec;
+                    job.sessionStartUnix = sessionStartUnix;
+                    job.baseDir = baseDir;
+                    job.queuedAtUnix = UnixNowSeconds();
+                    room->pendingCloudBackfill = std::move(job);
+                    queued = true;
+                }
+            }
+            if (queued) {
+                MaybeStartCloudBackfill(room);
+            }
+        }
+    }
+}
+
+LiveReplayConfig LiveEngine::BuildReplayConfigLocked() const {
+    LiveReplayConfig cfg;
+    cfg.cookie = cookie_;
+    cfg.userAgent = userAgent_;
+    return cfg;
+}
+
+LiveReplayListResult LiveEngine::ListRoomCloudReplays(const std::string& roomUuid, int timeRange, const std::atomic<bool>* cancel) {
+    int rid = 0;
+    int64_t uid = 0;
+    std::shared_ptr<RoomEntry> room;
+    LiveReplayConfig cfg;
+    {
+        std::lock_guard lock(mu_);
+        room = FindRoomLocked(roomUuid);
+        rid = room->roomId;
+        uid = room->anchorUid;
+        cfg = BuildReplayConfigLocked();
+    }
+    if (uid <= 0) {
+        try {
+            FetchRoomInfo(room);
+            std::lock_guard lock(mu_);
+            rid = room->roomId;
+            uid = room->anchorUid;
+        } catch (...) {}
+    }
+    return LiveReplayClient::ListRoomReplays(cfg, rid, uid, timeRange, cancel);
+}
+
+std::vector<std::filesystem::path> LiveEngine::DownloadCloudReplay(
+    const std::string& roomUuid,
+    const LiveReplayEntry& entry,
+    bool forceFullMp4,
+    const std::function<void(const LiveReplayDownloadProgress&)>& onProgress,
+    const std::atomic<bool>* cancel) {
+    std::string baseDir, name;
+    int roomId = entry.roomId;
+    LiveReplayConfig cfg;
+    {
+        std::lock_guard lock(mu_);
+        auto room = FindRoomLocked(roomUuid);
+        baseDir = directory_;
+        name = room->name;
+        if (roomId <= 0) roomId = room->roomId;
+        cfg = BuildReplayConfigLocked();
+    }
+
+    std::string title = entry.title.empty() ? "replay" : entry.title;
+    std::string sessionId = "replay-" + (entry.liveKey.empty() ? NewUuidHex().substr(0, 8) : entry.liveKey);
+    std::vector<std::filesystem::path> saved;
+    if (forceFullMp4) {
+        auto noExt = MakeCloudRecordingPathNoExt(PathFromUtf8(baseDir), roomId, name, title, entry.startTime, "云回放");
+        auto destMp4 = PathFromUtf8(PathToUtf8(noExt) + ".mp4");
+        auto path = LiveReplayClient::SynthesizeAndDownloadOwnReplayMp4(cfg, entry, destMp4, onProgress, cancel);
+        AppendEvent({"cloud-replay-file", sessionId, roomId, entry.startTime > 0 ? entry.startTime : UnixNowSeconds(), PathToUtf8(path)});
+        saved.push_back(std::move(path));
+    } else {
+        auto makePath = [&](int64_t ts, bool isFullMp4) {
+            return MakeCloudRecordingPathNoExt(PathFromUtf8(baseDir), roomId, name, title, ts, isFullMp4 ? "云回放" : "云补录");
+        };
+        saved = LiveReplayClient::DownloadReplaySlicesOrMp4(cfg, entry, entry.startTime, entry.endTime, makePath, onProgress, cancel);
+        for (const auto& p : saved) {
+            AppendEvent({"cloud-replay-file", sessionId, roomId, entry.startTime > 0 ? entry.startTime : UnixNowSeconds(), PathToUtf8(p)});
+        }
+    }
+    return saved;
+}
+
+void LiveEngine::MaybeStartCloudBackfill(const std::shared_ptr<RoomEntry>& room) {
+    if (stopping_.load() || room->cloudBackfillCancel.load()) return;
+    if (room->cloudBackfillRunning.exchange(true)) return;
+    std::optional<RoomEntry::PendingCloudBackfill> job;
+    {
+        std::lock_guard lock(mu_);
+        job = room->pendingCloudBackfill;
+    }
+    if (!job) {
+        room->cloudBackfillRunning.store(false);
+        return;
+    }
+    std::lock_guard cl(room->cloudThreadMu);
+    if (room->cloudBackfillThread.joinable()) room->cloudBackfillThread.join();
+    room->cloudBackfillThread = std::thread([this, room, job = std::move(*job)]() mutable {
+        CloudBackfillWorker(room, std::move(job));
+    });
+}
+
+void LiveEngine::CloudBackfillWorker(const std::shared_ptr<RoomEntry>& room, RoomEntry::PendingCloudBackfill job) {
+    struct RunGuard {
+        std::atomic<bool>& running;
+        ~RunGuard() { running.store(false); }
+    } runGuard{room->cloudBackfillRunning};
+
+    auto sleepCancelableSec = [&](int seconds) -> bool {
+        for (int i = 0; i < seconds * 4; ++i) {
+            if (stopping_.load() || room->cloudBackfillCancel.load()) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        }
+        return !stopping_.load() && !room->cloudBackfillCancel.load();
+    };
+
+    if (!sleepCancelableSec(10)) return;
+
+    bool stillStreaming = false;
+    int64_t anchorUid = job.anchorUid;
+    {
+        std::lock_guard lock(mu_);
+        stillStreaming = room->streaming;
+        if (anchorUid <= 0) anchorUid = room->anchorUid;
+    }
+    if (stillStreaming || anchorUid <= 0) {
+        try {
+            FetchRoomInfo(room);
+            std::lock_guard lock(mu_);
+            stillStreaming = room->streaming;
+            if (anchorUid <= 0) anchorUid = room->anchorUid;
+        } catch (...) {}
+    }
+
+    if (stillStreaming) {
+        if (UnixNowSeconds() - job.queuedAtUnix > 12 * 3600) {
+            std::lock_guard lock(mu_);
+            if (room->pendingCloudBackfill && room->pendingCloudBackfill->sessionId == job.sessionId) {
+                room->pendingCloudBackfill.reset();
+            }
+            std::lock_guard ml(room->metricsMu);
+            room->cloudBackfilling = false;
+            room->cloudBackfillStatus.clear();
+        } else {
+            std::lock_guard ml(room->metricsMu);
+            room->cloudBackfilling = false;
+            room->cloudBackfillStatus = "停播后将尝试云回放补全";
+        }
+        return;
+    }
+
+    {
+        std::lock_guard lock(mu_);
+        if (room->pendingCloudBackfill && room->pendingCloudBackfill->sessionId == job.sessionId) {
+            room->pendingCloudBackfill.reset();
+        }
+        room->lastCloudBackfillLiveTimeUnix = job.liveTimeUnix;
+    }
+    {
+        std::lock_guard ml(room->metricsMu);
+        room->cloudBackfilling = true;
+        room->cloudBackfillStatus = "检测云回放…";
+    }
+
+    LiveReplayConfig cfg;
+    {
+        std::lock_guard lock(mu_);
+        cfg = BuildReplayConfigLocked();
+    }
+
+    std::atomic<bool> localCancel{false};
+    auto combinedCancel = [&]() { return stopping_.load() || room->cloudBackfillCancel.load(); };
+    // Poll until broadcast appears in cloud replay list (up to 20 min total).
+    static constexpr int kBackoffSec[] = {15, 20, 30, 45, 60};
+    std::optional<LiveReplayEntry> matched;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(20);
+    int attempt = 0;
+
+    while (!combinedCancel()) {
+        if (LiveReplayClient::ExtractCookieValue(cfg.cookie, "SESSDATA").empty()) {
+            AppendEvent({"cloud-backfill-unavailable", job.sessionId, job.roomId, UnixNowSeconds(), "未登录账号，跳过云回放补全"});
+            std::lock_guard ml(room->metricsMu);
+            room->cloudBackfilling = false;
+            room->cloudBackfillStatus.clear();
+            return;
+        }
+        LiveReplayListResult listRes;
+        try {
+            listRes = LiveReplayClient::ListRoomReplays(cfg, job.roomId, anchorUid, 1, &room->cloudBackfillCancel);
+        } catch (...) {
+            listRes.status = LiveReplayAuthStatus::ApiError;
+        }
+
+        if (listRes.status == LiveReplayAuthStatus::NotLoggedIn ||
+            listRes.status == LiveReplayAuthStatus::NoPermission) {
+            std::string reason = (listRes.status == LiveReplayAuthStatus::NotLoggedIn)
+                ? "未登录账号，跳过云回放补全"
+                : "无该主播回放访问权限，已跳过云回放补全";
+            AppendEvent({"cloud-backfill-unavailable", job.sessionId, job.roomId, UnixNowSeconds(), reason});
+            std::lock_guard ml(room->metricsMu);
+            room->cloudBackfilling = false;
+            room->cloudBackfillStatus.clear();
+            return;
+        }
+        if (listRes.status == LiveReplayAuthStatus::Ok) {
+            matched = LiveReplayClient::MatchReplayForSession(listRes.entries, job.roomId, job.liveTimeUnix);
+            if (matched) break;
+        }
+
+        if (std::chrono::steady_clock::now() >= deadline) {
+            AppendEvent({"cloud-backfill-unavailable", job.sessionId, job.roomId, UnixNowSeconds(), "等待云端回放生成超时"});
+            std::lock_guard ml(room->metricsMu);
+            room->cloudBackfilling = false;
+            room->cloudBackfillStatus.clear();
+            return;
+        }
+        int waitSec = kBackoffSec[std::min<int>(attempt, static_cast<int>(std::size(kBackoffSec)) - 1)];
+        ++attempt;
+        if (!sleepCancelableSec(waitSec)) return;
+        {
+            std::lock_guard lock(mu_);
+            cfg = BuildReplayConfigLocked();
+        }
+    }
+
+    (void)localCancel;
+    if (!matched || combinedCancel()) {
+        std::lock_guard ml(room->metricsMu);
+        room->cloudBackfilling = false;
+        room->cloudBackfillStatus.clear();
+        return;
+    }
+
+    AppendEvent({"cloud-backfill-start", job.sessionId, job.roomId, UnixNowSeconds(), matched->liveKey});
+
+    bool usedFullMp4 = false;
+    std::vector<int64_t> sliceStartTimes;
+    auto makePathNoExt = [&](int64_t ts, bool isFullMp4) {
+        if (isFullMp4) usedFullMp4 = true;
+        sliceStartTimes.push_back(ts);
+        return MakeCloudRecordingPathNoExt(
+            PathFromUtf8(job.baseDir), job.roomId, job.anchorName,
+            matched->title.empty() ? job.title : matched->title,
+            ts, isFullMp4 ? "云回放" : "云补录");
+    };
+
+    auto onProg = [&](const LiveReplayDownloadProgress& p) {
+        std::string status;
+        if (p.phase == "synthesizing") {
+            status = "合成云回放…";
+        } else if (p.phase == "slice" && p.totalSegments > 0) {
+            int pct = static_cast<int>(std::clamp((p.downloadedSegments * 100) / p.totalSegments, 0, 100));
+            status = "下载云补录 " + std::to_string(pct) + "%";
+        } else if (p.phase == "downloading" && p.totalBytes > 0) {
+            int pct = static_cast<int>(std::clamp<uint64_t>((p.downloadedBytes * 100) / p.totalBytes, 0, 100));
+            status = "下载云补录 " + std::to_string(pct) + "%";
+        } else {
+            status = "下载云补录…";
+        }
+        std::lock_guard ml(room->metricsMu);
+        room->cloudBackfillStatus = std::move(status);
+    };
+
+    std::vector<std::filesystem::path> saved;
+    try {
+        saved = LiveReplayClient::DownloadReplaySlicesOrMp4(
+            cfg, *matched, matched->startTime, job.missingEndUnix, makePathNoExt, onProg, &room->cloudBackfillCancel);
+    } catch (const std::exception& ex) {
+        AppendEvent({"cloud-backfill-unavailable", job.sessionId, job.roomId, UnixNowSeconds(), ex.what()});
+        std::lock_guard ml(room->metricsMu);
+        room->cloudBackfilling = false;
+        room->cloudBackfillStatus.clear();
+        return;
+    }
+
+    int64_t maxAllowed = std::max<int64_t>(0, job.sessionStartUnix - 1);
+    for (size_t i = 0; i < saved.size(); ++i) {
+        int64_t ts = (i < sliceStartTimes.size() && sliceStartTimes[i] > 0) ? sliceStartTimes[i] : matched->startTime;
+        int64_t evTime = std::min(ts > 0 ? ts : maxAllowed, maxAllowed);
+        AppendEvent({usedFullMp4 ? "cloud-replay-file" : "cloud-backfill-file", job.sessionId, job.roomId, evTime, PathToUtf8(saved[i])});
+    }
+
+    if (!usedFullMp4 && !saved.empty() && !combinedCancel()) {
+        std::lock_guard lock(mergeMu_);
+        if (!combinedCancel()) {
+            auto localFiles = LiveSessionGrouping::RelatedFiles(ReadEvents(), job.roomId, job.sessionId, 120);
+            if (!localFiles.empty()) {
+                std::vector<std::string> combined;
+                combined.reserve(saved.size() + localFiles.size());
+                for (const auto& p : saved) combined.push_back(PathToUtf8(p));
+                for (const auto& lf : localFiles) combined.push_back(lf);
+                auto firstParent = std::filesystem::absolute(PathFromUtf8(localFiles[0])).parent_path();
+                std::string cleanSid = ReplaceAll(job.sessionId, "-", "");
+                auto output = firstParent / PathFromUtf8("merged-" + cleanSid + "-cloud.mkv");
+                if (!std::filesystem::exists(output)) {
+                    try {
+                        LiveMerge::Merge(combined, output, &stopping_);
+                        AppendEvent({"merge-complete", job.sessionId, job.roomId, UnixNowSeconds(), PathToUtf8(output)});
+                    } catch (...) {
+                        // Silently preserve standalone cloud backfill + local recording files if codec/params differ.
+                    }
+                }
+            }
+        }
+    }
+
+    int64_t gapSec = (job.missingEndUnix > matched->startTime) ? (job.missingEndUnix - matched->startTime) : 0;
+    std::string summary = usedFullMp4 ? "已下载云回放" : ("已云补录 " + FormatShortDuration(static_cast<double>(gapSec)));
+    AppendEvent({"cloud-backfill-complete", job.sessionId, job.roomId, UnixNowSeconds(), summary});
+    {
+        std::lock_guard ml(room->metricsMu);
+        room->cloudBackfilling = false;
+        room->cloudBackfillStatus = std::move(summary);
     }
 }
 
@@ -1415,6 +2066,14 @@ void LiveEngine::WatchLoop() {
                 bool wasStreaming = room->streaming;
                 FetchRoomInfo(room);
                 if (!room->streaming && wasStreaming) room->autoRecordForThisSession = true;
+                if (!room->streaming && !room->cloudBackfillRunning.load()) {
+                    bool hasPending = false;
+                    {
+                        std::lock_guard lock(mu_);
+                        hasPending = room->pendingCloudBackfill.has_value();
+                    }
+                    if (hasPending) MaybeStartCloudBackfill(room);
+                }
                 if (room->streaming && room->autoRecord && room->autoRecordForThisSession && !room->recording.load()) {
                     StartRoomInternal(room);
                 }
